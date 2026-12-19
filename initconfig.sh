@@ -29,6 +29,60 @@ trim_whitespace() {
     printf '%s' "$s"
 }
 
+register_saved_cert() {
+    local mode="$1"
+    local domain="$2"
+    local cert_file="$3"
+    local key_file="$4"
+    local cert_json="$5"
+    [[ -z "$mode" || "${mode,,}" == "none" || -z "$cert_json" ]] && return 0
+
+    local i
+    for i in "${!SAVED_CERT_JSONS[@]}"; do
+        if [[ "${SAVED_CERT_MODES[$i]}" == "$mode" && "${SAVED_CERT_DOMAINS[$i]}" == "$domain" && "${SAVED_CERT_FILES[$i]}" == "$cert_file" && "${SAVED_CERT_KEY_FILES[$i]}" == "$key_file" && "${SAVED_CERT_JSONS[$i]}" == "$cert_json" ]]; then
+            return 0
+        fi
+    done
+
+    SAVED_CERT_MODES+=("$mode")
+    SAVED_CERT_DOMAINS+=("$domain")
+    SAVED_CERT_FILES+=("$cert_file")
+    SAVED_CERT_KEY_FILES+=("$key_file")
+    SAVED_CERT_JSONS+=("$cert_json")
+
+    if [[ -z "$saved_cert_domain" && -n "$domain" && "$domain" != "example.com" ]]; then
+        saved_cert_domain="$domain"
+    fi
+    if [[ -z "$saved_cert_file" && -n "$cert_file" ]]; then
+        saved_cert_file="$cert_file"
+    fi
+    if [[ -z "$saved_key_file" && -n "$key_file" ]]; then
+        saved_key_file="$key_file"
+    fi
+    if [[ "$cert_file" == "/etc/V2bX/fullchain.cer" && -n "$domain" && "$domain" != "example.com" && -z "$DEFAULT_CERTFILE_DOMAIN" ]]; then
+        DEFAULT_CERTFILE_DOMAIN="$domain"
+    fi
+}
+
+format_cert_config_block() {
+    local compact_json="$1"
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$compact_json" <<'PY' 2>/dev/null
+import json, sys
+obj = json.loads(sys.argv[1])
+text = json.dumps(obj, indent=4, ensure_ascii=False)
+lines = text.splitlines()
+out = [lines[0]] + [("            " + l) for l in lines[1:]]
+print("\n".join(out))
+PY
+        return 0
+    elif command -v jq >/dev/null 2>&1; then
+        printf '%s' "$compact_json" | jq --indent 4 '.' 2>/dev/null | awk 'NR==1{print; next}{print "            " $0}'
+        return 0
+    fi
+    printf '%s' "$compact_json"
+}
+
 configure_dns_cert_params() {
     cert_provider="${saved_dns_provider:-cloudflare}"
     cert_email="v2bx@github.com"
@@ -126,27 +180,204 @@ configure_dns_cert_params() {
     fi
 }
 
-add_node_config() {
-    echo -e "${green}请选择节点核心类型：${plain}"
-    echo -e "${green}1. xray${plain}"
-    echo -e "${green}2. singbox${plain}"
-    echo -e "${green}3. hysteria2${plain}"
-    read -rp "请输入：" core_type
-    if [ "$core_type" == "1" ]; then
-        core="xray"
-        core_xray=true
-    elif [ "$core_type" == "2" ]; then
-        core="sing"
-        core_sing=true
-    elif [ "$core_type" == "3" ]; then
-        core="hysteria2"
-        core_hysteria2=true
-    else
-        echo "无效的选择。请选择 1 2 3。"
-        continue
+configure_node_cert() {
+    local is_reality="$1"
+    local is_tls="$2"
+
+    certmode="none"
+    certdomain="example.com"
+    certfile="/etc/V2bX/fullchain.cer"
+    keyfile="/etc/V2bX/cert.key"
+    cert_email="v2bx@github.com"
+    cert_provider="cloudflare"
+    dns_env_block='                    "EnvName": "env1"'
+    dns_configured=false
+    cert_config_block=""
+
+    if [[ "$is_reality" == "y" || "$is_reality" == "Y" || ( "$is_tls" != "y" && "$is_tls" != "Y" ) ]]; then
+        cert_config_block=$(cat <<EOF
+{
+                "CertMode": "none",
+                "RejectUnknownSni": false,
+                "CertDomain": "example.com",
+                "CertFile": "/etc/V2bX/fullchain.cer",
+                "KeyFile": "/etc/V2bX/cert.key",
+                "Email": "v2bx@github.com",
+                "Provider": "cloudflare",
+                "DNSEnv": {
+                    "EnvName": "env1"
+                }
+            }
+EOF
+)
+        return 0
     fi
+
+    if [[ ${#SAVED_CERT_JSONS[@]} -eq 1 ]]; then
+        echo -e "${yellow}检测到已有证书配置：${plain}"
+        echo -e "  模式: ${green}${SAVED_CERT_MODES[0]}${plain} | 域名: ${green}${SAVED_CERT_DOMAINS[0]}${plain} | 证书: ${green}${SAVED_CERT_FILES[0]}${plain}"
+        read -rp "是否直接复用该证书配置？(y/n，默认y): " reuse_cert
+        reuse_cert=$(trim_whitespace "$reuse_cert")
+        if [[ -z "$reuse_cert" || "$reuse_cert" == "y" || "$reuse_cert" == "Y" ]]; then
+            certmode="${SAVED_CERT_MODES[0]}"
+            certdomain="${SAVED_CERT_DOMAINS[0]}"
+            certfile="${SAVED_CERT_FILES[0]}"
+            keyfile="${SAVED_CERT_KEY_FILES[0]}"
+            cert_config_block=$(format_cert_config_block "${SAVED_CERT_JSONS[0]}")
+            echo -e "${green}已复用已有证书配置 (${certmode} / ${certdomain})${plain}"
+            return 0
+        fi
+    elif [[ ${#SAVED_CERT_JSONS[@]} -gt 1 ]]; then
+        echo -e "${yellow}检测到已有的多个证书配置：${plain}"
+        local idx
+        for idx in "${!SAVED_CERT_JSONS[@]}"; do
+            echo -e "  ${green}$((idx + 1)).${plain} 模式: ${SAVED_CERT_MODES[$idx]} | 域名: ${SAVED_CERT_DOMAINS[$idx]} | 证书: ${SAVED_CERT_FILES[$idx]}"
+        done
+        echo -e "  ${green}0.${plain} 手动配置新证书"
+        while true; do
+            read -rp "请选择要复用的证书 [默认1]: " cert_choice
+            cert_choice=$(trim_whitespace "$cert_choice")
+            [[ -z "$cert_choice" ]] && cert_choice="1"
+            if [[ "$cert_choice" == "0" ]]; then
+                break
+            elif [[ "$cert_choice" =~ ^[0-9]+$ ]] && [[ "$cert_choice" -ge 1 && "$cert_choice" -le ${#SAVED_CERT_JSONS[@]} ]]; then
+                local ci=$((cert_choice - 1))
+                certmode="${SAVED_CERT_MODES[$ci]}"
+                certdomain="${SAVED_CERT_DOMAINS[$ci]}"
+                certfile="${SAVED_CERT_FILES[$ci]}"
+                keyfile="${SAVED_CERT_KEY_FILES[$ci]}"
+                cert_config_block=$(format_cert_config_block "${SAVED_CERT_JSONS[$ci]}")
+                echo -e "${green}已复用已有证书配置 (${certmode} / ${certdomain})${plain}"
+                return 0
+            else
+                echo -e "${red}无效选择，请输入 0-${#SAVED_CERT_JSONS[@]}${plain}"
+            fi
+        done
+    fi
+
+    echo -e "${yellow}请选择证书申请模式：${plain}"
+    echo -e "${green}1. http模式自动申请，节点域名已正确解析${plain}"
+    echo -e "${green}2. dns模式自动申请，需填入正确域名服务商API参数${plain}"
+    echo -e "${green}3. self模式，自签证书${plain}"
+    echo -e "${green}4. file模式，使用已有证书文件${plain}"
+    while true; do
+        read -rp "请输入 [1-4]: " certmode_choice
+        certmode_choice=$(trim_whitespace "$certmode_choice")
+        case "$certmode_choice" in
+            1 ) certmode="http"; break ;;
+            2 ) certmode="dns"; break ;;
+            3 ) certmode="self"; break ;;
+            4 ) certmode="file"; break ;;
+            * ) echo -e "${red}无效的选择，请输入 1-4。${plain}" ;;
+        esac
+    done
+
+    if [[ -n "$saved_cert_domain" && "$saved_cert_domain" != "example.com" ]]; then
+        read -rp "请输入节点证书域名 (直接回车默认 ${saved_cert_domain}): " input_domain
+        input_domain=$(trim_whitespace "$input_domain")
+        certdomain="${input_domain:-$saved_cert_domain}"
+    else
+        read -rp "请输入节点证书域名(example.com)：" input_domain
+        input_domain=$(trim_whitespace "$input_domain")
+        certdomain="${input_domain:-example.com}"
+    fi
+
+    if [[ "$certmode" == "file" ]]; then
+        local def_cf="${saved_cert_file:-/etc/V2bX/fullchain.cer}"
+        local def_kf="${saved_key_file:-/etc/V2bX/cert.key}"
+        read -rp "请输入证书文件路径 (直接回车默认 ${def_cf}): " input_cf
+        input_cf=$(trim_whitespace "$input_cf")
+        certfile="${input_cf:-$def_cf}"
+        read -rp "请输入私钥文件路径 (直接回车默认 ${def_kf}): " input_kf
+        input_kf=$(trim_whitespace "$input_kf")
+        keyfile="${input_kf:-$def_kf}"
+    else
+        local matched_idx=-1 i
+        for i in "${!SAVED_CERT_DOMAINS[@]}"; do
+            if [[ "${SAVED_CERT_DOMAINS[$i]}" == "$certdomain" && -n "${SAVED_CERT_FILES[$i]}" && -n "${SAVED_CERT_KEY_FILES[$i]}" ]]; then
+                matched_idx=$i
+                break
+            fi
+        done
+        if [[ $matched_idx -ge 0 ]]; then
+            certfile="${SAVED_CERT_FILES[$matched_idx]}"
+            keyfile="${SAVED_CERT_KEY_FILES[$matched_idx]}"
+        elif [[ -n "$DEFAULT_CERTFILE_DOMAIN" && "$DEFAULT_CERTFILE_DOMAIN" != "$certdomain" && "$certdomain" != "example.com" ]]; then
+            local safe_dom="${certdomain//\*/wildcard}"
+            safe_dom="${safe_dom//\//_}"
+            certfile="/etc/V2bX/${safe_dom}.cer"
+            keyfile="/etc/V2bX/${safe_dom}.key"
+            echo -e "${yellow}检测到默认证书路径已被 ${DEFAULT_CERTFILE_DOMAIN} 使用，已为 ${certdomain} 分配独立证书路径：${certfile}${plain}"
+        fi
+    fi
+
+    if [[ "$certmode" == "dns" ]]; then
+        configure_dns_cert_params
+        if [[ "$dns_configured" != true ]]; then
+            echo -e "${red}未填写 DNS API 凭据，请手动修改配置文件后重启V2bX！${plain}"
+        fi
+    elif [[ "$certmode" == "file" ]]; then
+        if [[ ! -s "$certfile" || ! -s "$keyfile" ]]; then
+            echo -e "${yellow}提示：当前证书文件 ${certfile} 或私钥 ${keyfile} 尚不存在，请确保重启前已放置好证书文件${plain}"
+        fi
+    elif [[ "$certmode" != "http" && "$certmode" != "self" ]]; then
+        echo -e "${red}请手动修改配置文件后重启V2bX！${plain}"
+    fi
+
+    cert_config_block=$(cat <<EOF
+{
+                "CertMode": "$(json_escape "$certmode")",
+                "RejectUnknownSni": false,
+                "CertDomain": "$(json_escape "$certdomain")",
+                "CertFile": "$(json_escape "$certfile")",
+                "KeyFile": "$(json_escape "$keyfile")",
+                "Email": "$(json_escape "$cert_email")",
+                "Provider": "$(json_escape "$cert_provider")",
+                "DNSEnv": {
+${dns_env_block}
+                }
+            }
+EOF
+)
+
+    local compact_new_cert
+    if command -v python3 >/dev/null 2>&1; then
+        compact_new_cert=$(python3 -c 'import json,sys; print(json.dumps(json.loads(sys.stdin.read()), ensure_ascii=False, separators=(",",":")))' <<< "$cert_config_block" 2>/dev/null)
+    elif command -v jq >/dev/null 2>&1; then
+        compact_new_cert=$(jq -c '.' <<< "$cert_config_block" 2>/dev/null)
+    else
+        compact_new_cert=$(printf '%s' "$cert_config_block" | tr '\n' ' ' | sed -E 's/[[:space:]]+/ /g')
+    fi
+    [[ -n "$compact_new_cert" ]] && register_saved_cert "$certmode" "$certdomain" "$certfile" "$keyfile" "$compact_new_cert"
+}
+
+add_node_config() {
+    while true; do
+        echo -e "${green}请选择节点核心类型：${plain}"
+        echo -e "${green}1. xray${plain}"
+        echo -e "${green}2. singbox${plain}"
+        echo -e "${green}3. hysteria2${plain}"
+        read -rp "请输入：" core_type
+        core_type=$(trim_whitespace "$core_type")
+        if [ "$core_type" == "1" ]; then
+            core="xray"
+            core_xray=true
+            break
+        elif [ "$core_type" == "2" ]; then
+            core="sing"
+            core_sing=true
+            break
+        elif [ "$core_type" == "3" ]; then
+            core="hysteria2"
+            core_hysteria2=true
+            break
+        else
+            echo -e "${red}无效的选择，请输入 1、2 或 3。${plain}"
+        fi
+    done
     while true; do
         read -rp "请输入节点Node ID：" NodeID
+        NodeID=$(trim_whitespace "$NodeID")
         # 判断NodeID是否为正整数
         if [[ "$NodeID" =~ ^[0-9]+$ ]]; then
             break  # 输入正确，退出循环
@@ -155,26 +386,25 @@ add_node_config() {
         fi
     done
 
-    if [ "$core_hysteria2" = true ] && [ "$core_xray" = false ] && [ "$core_sing" = false ]; then
+    if [ "$core" == "hysteria2" ]; then
         NodeType="hysteria2"
+        echo -e "${green}hysteria2 核心自动使用 hysteria2 协议${plain}"
     else
         echo -e "${yellow}请选择节点传输协议：${plain}"
         echo -e "${green}1. Shadowsocks${plain}"
         echo -e "${green}2. Vless${plain}"
         echo -e "${green}3. Vmess${plain}"
-        if [ "$core_sing" == true ]; then
+        if [ "$core" == "sing" ]; then
             echo -e "${green}4. Hysteria${plain}"
             echo -e "${green}5. Hysteria2${plain}"
         fi
-        if [ "$core_hysteria2" == true ] && [ "$core_sing" = false ]; then
-            echo -e "${green}5. Hysteria2${plain}"
-        fi
-        echo -e "${green}6. Trojan${plain}"  
-        if [ "$core_sing" == true ]; then
+        echo -e "${green}6. Trojan${plain}"
+        if [ "$core" == "sing" ]; then
             echo -e "${green}7. Tuic${plain}"
             echo -e "${green}8. AnyTLS${plain}"
         fi
         read -rp "请输入：" NodeType
+        NodeType=$(trim_whitespace "$NodeType")
         case "$NodeType" in
             1 ) NodeType="shadowsocks" ;;
             2 ) NodeType="vless" ;;
@@ -191,56 +421,35 @@ add_node_config() {
     isreality=""
     istls=""
     if [ "$NodeType" == "vless" ]; then
-        read -rp "请选择是否为reality节点？(y/n)" isreality
+        read -rp "请选择是否为reality节点？(y/n): " isreality
     elif [ "$NodeType" == "hysteria" ] || [ "$NodeType" == "hysteria2" ] || [ "$NodeType" == "tuic" ] || [ "$NodeType" == "anytls" ]; then
         fastopen=false
         istls="y"
     fi
 
-    if [[ "$isreality" != "y" && "$isreality" != "Y" &&  "$istls" != "y" ]]; then
-        read -rp "请选择是否进行TLS配置？(y/n)" istls
+    if [[ "$isreality" != "y" && "$isreality" != "Y" && "$istls" != "y" ]]; then
+        read -rp "请选择是否进行TLS配置？(y/n): " istls
     fi
 
-    certmode="none"
-    certdomain="example.com"
-    cert_email="v2bx@github.com"
-    cert_provider="cloudflare"
-    dns_env_block='                    "EnvName": "env1"'
-    dns_configured=false
-    if [[ "$isreality" != "y" && "$isreality" != "Y" && ( "$istls" == "y" || "$istls" == "Y" ) ]]; then
-        echo -e "${yellow}请选择证书申请模式：${plain}"
-        echo -e "${green}1. http模式自动申请，节点域名已正确解析${plain}"
-        echo -e "${green}2. dns模式自动申请，需填入正确域名服务商API参数${plain}"
-        echo -e "${green}3. self模式，自签证书或提供已有证书文件${plain}"
-        read -rp "请输入：" certmode
-        case "$certmode" in
-            1 ) certmode="http" ;;
-            2 ) certmode="dns" ;;
-            3 ) certmode="self" ;;
-        esac
-        read -rp "请输入节点证书域名(example.com)：" certdomain
-        certdomain=$(trim_whitespace "$certdomain")
-        if [ "$certmode" == "dns" ]; then
-            configure_dns_cert_params
-            if [ "$dns_configured" != true ]; then
-                echo -e "${red}未填写 DNS API 凭据，请手动修改配置文件后重启V2bX！${plain}"
-            fi
-        elif [ "$certmode" != "http" ]; then
-            echo -e "${red}请手动修改配置文件后重启V2bX！${plain}"
-        fi
-    fi
+    configure_node_cert "$isreality" "$istls"
+
     ipv6_support=$(check_ipv6_support)
     listen_ip="0.0.0.0"
     if [ "$ipv6_support" -eq 1 ]; then
         listen_ip="::"
     fi
+
+    local esc_host esc_key
+    esc_host=$(json_escape "$ApiHost")
+    esc_key=$(json_escape "$ApiKey")
+
     node_config=""
-    if [ "$core_type" == "1" ]; then 
-    node_config=$(cat <<EOF
+    if [ "$core_type" == "1" ]; then
+        node_config=$(cat <<EOF
 {
             "Core": "$core",
-            "ApiHost": "$ApiHost",
-            "ApiKey": "$ApiKey",
+            "ApiHost": "$esc_host",
+            "ApiKey": "$esc_key",
             "NodeID": $NodeID,
             "NodeType": "$NodeType",
             "Timeout": 30,
@@ -252,27 +461,16 @@ add_node_config() {
             "EnableUot": true,
             "EnableTFO": true,
             "DNSType": "UseIPv4",
-            "CertConfig": {
-                "CertMode": "$certmode",
-                "RejectUnknownSni": false,
-                "CertDomain": "$certdomain",
-                "CertFile": "/etc/V2bX/fullchain.cer",
-                "KeyFile": "/etc/V2bX/cert.key",
-                "Email": "$cert_email",
-                "Provider": "$cert_provider",
-                "DNSEnv": {
-${dns_env_block}
-                }
-            }
+            "CertConfig": ${cert_config_block}
         },
 EOF
 )
     elif [ "$core_type" == "2" ]; then
-    node_config=$(cat <<EOF
+        node_config=$(cat <<EOF
 {
             "Core": "$core",
-            "ApiHost": "$ApiHost",
-            "ApiKey": "$ApiKey",
+            "ApiHost": "$esc_host",
+            "ApiKey": "$esc_key",
             "NodeID": $NodeID,
             "NodeType": "$NodeType",
             "Timeout": 30,
@@ -282,27 +480,16 @@ EOF
             "MinReportTraffic": 0,
             "TCPFastOpen": $fastopen,
             "SniffEnabled": true,
-            "CertConfig": {
-                "CertMode": "$certmode",
-                "RejectUnknownSni": false,
-                "CertDomain": "$certdomain",
-                "CertFile": "/etc/V2bX/fullchain.cer",
-                "KeyFile": "/etc/V2bX/cert.key",
-                "Email": "$cert_email",
-                "Provider": "$cert_provider",
-                "DNSEnv": {
-${dns_env_block}
-                }
-            }
+            "CertConfig": ${cert_config_block}
         },
 EOF
 )
     elif [ "$core_type" == "3" ]; then
-    node_config=$(cat <<EOF
+        node_config=$(cat <<EOF
 {
             "Core": "$core",
-            "ApiHost": "$ApiHost",
-            "ApiKey": "$ApiKey",
+            "ApiHost": "$esc_host",
+            "ApiKey": "$esc_key",
             "NodeID": $NodeID,
             "NodeType": "$NodeType",
             "Hysteria2ConfigPath": "/etc/V2bX/hy2config.yaml",
@@ -311,18 +498,7 @@ EOF
             "SendIP": "0.0.0.0",
             "DeviceOnlineMinTraffic": 200,
             "MinReportTraffic": 0,
-            "CertConfig": {
-                "CertMode": "$certmode",
-                "RejectUnknownSni": false,
-                "CertDomain": "$certdomain",
-                "CertFile": "/etc/V2bX/fullchain.cer",
-                "KeyFile": "/etc/V2bX/cert.key",
-                "Email": "$cert_email",
-                "Provider": "$cert_provider",
-                "DNSEnv": {
-${dns_env_block}
-                }
-            }
+            "CertConfig": ${cert_config_block}
         },
 EOF
 )
@@ -354,6 +530,15 @@ generate_config_file() {
     saved_cf_token=""
     saved_cf_email=""
     saved_cf_api_key=""
+    saved_cert_domain=""
+    saved_cert_file=""
+    saved_key_file=""
+    DEFAULT_CERTFILE_DOMAIN=""
+    SAVED_CERT_MODES=()
+    SAVED_CERT_DOMAINS=()
+    SAVED_CERT_FILES=()
+    SAVED_CERT_KEY_FILES=()
+    SAVED_CERT_JSONS=()
     if [[ -s "/etc/V2bX/config.json" ]]; then
         saved_ApiHost=$(sed -n 's/.*"ApiHost":[[:space:]]*"\([^"]*\)".*/\1/p' "/etc/V2bX/config.json" | head -n 1)
         saved_ApiKey=$(sed -n 's/.*"ApiKey":[[:space:]]*"\([^"]*\)".*/\1/p' "/etc/V2bX/config.json" | head -n 1)
@@ -674,7 +859,7 @@ quic:
   maxConnReceiveWindow: 20971520
   maxIdleTimeout: 30s
   maxIncomingStreams: 1024
-  disablePathMTUDiscovery: false
+  disablePathMTUDiscovery: true
 ignoreClientBandwidth: false
 disableUDP: false
 udpIdleTimeout: 60s

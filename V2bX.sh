@@ -906,6 +906,342 @@ trim_whitespace() {
     printf '%s' "$s"
 }
 
+mask_secret() {
+    local s="$1"
+    local len=${#s}
+    if [[ $len -le 6 ]]; then
+        printf '***'
+    else
+        printf '%s****%s' "${s:0:4}" "${s: -4}"
+    fi
+}
+
+register_saved_api() {
+    local host="$1"
+    local key="$2"
+    [[ -z "$host" || -z "$key" ]] && return 0
+    local i
+    for i in "${!SAVED_API_HOSTS[@]}"; do
+        if [[ "${SAVED_API_HOSTS[$i]}" == "$host" && "${SAVED_API_KEYS[$i]}" == "$key" ]]; then
+            return 0
+        fi
+    done
+    SAVED_API_HOSTS+=("$host")
+    SAVED_API_KEYS+=("$key")
+    if [[ -z "$saved_ApiHost" ]]; then
+        saved_ApiHost="$host"
+        saved_ApiKey="$key"
+    fi
+}
+
+register_saved_cert() {
+    local mode="$1"
+    local domain="$2"
+    local cert_file="$3"
+    local key_file="$4"
+    local cert_json="$5"
+    [[ -z "$mode" || "${mode,,}" == "none" || -z "$cert_json" ]] && return 0
+
+    local i
+    for i in "${!SAVED_CERT_JSONS[@]}"; do
+        if [[ "${SAVED_CERT_MODES[$i]}" == "$mode" && "${SAVED_CERT_DOMAINS[$i]}" == "$domain" && "${SAVED_CERT_FILES[$i]}" == "$cert_file" && "${SAVED_CERT_KEY_FILES[$i]}" == "$key_file" && "${SAVED_CERT_JSONS[$i]}" == "$cert_json" ]]; then
+            return 0
+        fi
+    done
+
+    SAVED_CERT_MODES+=("$mode")
+    SAVED_CERT_DOMAINS+=("$domain")
+    SAVED_CERT_FILES+=("$cert_file")
+    SAVED_CERT_KEY_FILES+=("$key_file")
+    SAVED_CERT_JSONS+=("$cert_json")
+
+    if [[ -z "$saved_cert_domain" && -n "$domain" && "$domain" != "example.com" ]]; then
+        saved_cert_domain="$domain"
+    fi
+    if [[ -z "$saved_cert_file" && -n "$cert_file" ]]; then
+        saved_cert_file="$cert_file"
+    fi
+    if [[ -z "$saved_key_file" && -n "$key_file" ]]; then
+        saved_key_file="$key_file"
+    fi
+    if [[ "$cert_file" == "/etc/V2bX/fullchain.cer" && -n "$domain" && "$domain" != "example.com" && -z "$DEFAULT_CERTFILE_DOMAIN" ]]; then
+        DEFAULT_CERTFILE_DOMAIN="$domain"
+    fi
+}
+
+get_cert_domain_from_file() {
+    local cert_file="$1"
+    [[ -s "$cert_file" ]] || return 0
+    command -v openssl >/dev/null 2>&1 || return 0
+    local domain=""
+    domain=$(openssl x509 -noout -ext subjectAltName -in "$cert_file" 2>/dev/null | grep -oE 'DNS:[^,[:space:]]+' | head -n 1 | sed 's/^DNS://')
+    if [[ -z "$domain" ]]; then
+        domain=$(openssl x509 -noout -subject -in "$cert_file" 2>/dev/null | sed -n 's/.*CN[[:space:]]*=[[:space:]]*\([^,/]*\).*/\1/p' | head -n 1)
+    fi
+    trim_whitespace "$domain"
+}
+
+format_cert_config_block() {
+    local compact_json="$1"
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$compact_json" <<'PY' 2>/dev/null
+import json, sys
+obj = json.loads(sys.argv[1])
+text = json.dumps(obj, indent=4, ensure_ascii=False)
+lines = text.splitlines()
+out = [lines[0]] + [("            " + l) for l in lines[1:]]
+print("\n".join(out))
+PY
+        return 0
+    elif command -v jq >/dev/null 2>&1; then
+        printf '%s' "$compact_json" | jq --indent 4 '.' 2>/dev/null | awk 'NR==1{print; next}{print "            " $0}'
+        return 0
+    fi
+    printf '%s' "$compact_json"
+}
+
+parse_existing_config_records() {
+    local cfg="$1"
+    [[ -s "$cfg" ]] || return 0
+
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$cfg" <<'PY' 2>/dev/null
+import json, re, sys
+
+def strip_jsonc(text):
+    out = []
+    i, n = 0, len(text)
+    in_str = False
+    esc = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == '\\':
+                esc = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+        else:
+            if ch == '"':
+                in_str = True
+                out.append(ch)
+                i += 1
+            elif ch == '/' and i + 1 < n and text[i + 1] == '/':
+                i += 2
+                while i < n and text[i] != '\n':
+                    i += 1
+            elif ch == '/' and i + 1 < n and text[i + 1] == '*':
+                i += 2
+                while i + 1 < n and not (text[i] == '*' and text[i + 1] == '/'):
+                    i += 1
+                i += 2
+            else:
+                out.append(ch)
+                i += 1
+    cleaned = "".join(out)
+    cleaned = re.sub(r',(\s*[}\]])', r'\1', cleaned)
+    return cleaned
+
+with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
+    raw = f.read()
+
+try:
+    data = json.loads(raw)
+except Exception:
+    try:
+        data = json.loads(strip_jsonc(raw))
+    except Exception:
+        sys.exit(1)
+
+if not isinstance(data, dict):
+    sys.exit(1)
+
+SEP = "\x1f"
+nodes = data.get("Nodes") or []
+if not isinstance(nodes, list):
+    nodes = []
+
+seen_apis = []
+seen_certs = []
+default_cert_domain = ""
+dns_best = None
+dns_fallback = None
+
+def is_placeholder_api(h, k):
+    return h in ("http://127.0.0.1:667", "https://example.com", "") or k in ("123", "123456", "")
+
+for node in nodes:
+    if not isinstance(node, dict):
+        continue
+    core = str(node.get("Core") or "").strip()
+    nid = str(node.get("NodeID") if node.get("NodeID") is not None else "").strip()
+    ntype = str(node.get("NodeType") or "").strip()
+    host = str(node.get("ApiHost") or "").strip()
+    key = str(node.get("ApiKey") or "").strip()
+    cc = node.get("CertConfig") if isinstance(node.get("CertConfig"), dict) else {}
+    cmode = str(cc.get("CertMode") or "none").strip()
+    cdomain = str(cc.get("CertDomain") or "").strip()
+    cfile = str(cc.get("CertFile") or "").strip()
+    kfile = str(cc.get("KeyFile") or "").strip()
+    provider = str(cc.get("Provider") or "").strip()
+    dns_env = cc.get("DNSEnv") if isinstance(cc.get("DNSEnv"), dict) else {}
+
+    print(SEP.join(["NODE", core, nid, ntype, host, cmode, cdomain]))
+
+    if host and key and (host, key) not in seen_apis:
+        seen_apis.append((host, key))
+
+    if cmode.lower() != "none" and cmode != "":
+        if (cdomain and cdomain != "example.com") or cfile:
+            compact = json.dumps(cc, ensure_ascii=False, separators=(",", ":"))
+            sig = (cmode, cdomain, cfile, kfile, compact)
+            if sig not in seen_certs:
+                seen_certs.append(sig)
+            if cfile == "/etc/V2bX/fullchain.cer" and cdomain and cdomain != "example.com" and not default_cert_domain:
+                default_cert_domain = cdomain
+
+    cf_token = str(dns_env.get("CLOUDFLARE_DNS_API_TOKEN") or dns_env.get("CF_DNS_API_TOKEN") or "").strip()
+    cf_email = str(dns_env.get("CLOUDFLARE_EMAIL") or "").strip()
+    cf_key = str(dns_env.get("CLOUDFLARE_API_KEY") or "").strip()
+    if provider or cf_token or (cf_email and cf_key):
+        entry = (provider or "cloudflare", cf_token, cf_email, cf_key)
+        if cmode.lower() == "dns" or cf_token or (cf_email and cf_key):
+            if dns_best is None:
+                dns_best = entry
+        elif dns_fallback is None:
+            dns_fallback = entry
+
+# Put non-placeholder panels before placeholder ones
+seen_apis.sort(key=lambda x: 1 if is_placeholder_api(x[0], x[1]) else 0)
+for host, key in seen_apis:
+    print(SEP.join(["API", host, key]))
+
+for cmode, cdomain, cfile, kfile, compact in seen_certs:
+    print(SEP.join(["CERT", cmode, cdomain, cfile, kfile, compact]))
+
+if default_cert_domain:
+    print(SEP.join(["DEFAULT_CERT_DOMAIN", default_cert_domain]))
+
+chosen_dns = dns_best or dns_fallback
+if chosen_dns:
+    print(SEP.join(["DNS", chosen_dns[0], chosen_dns[1], chosen_dns[2], chosen_dns[3]]))
+PY
+        return $?
+    elif command -v jq >/dev/null 2>&1; then
+        jq -r '
+def sep: "\u001f";
+def nodes: (.Nodes // []);
+(nodes[] | [
+  "NODE",
+  (.Core // ""),
+  ((.NodeID // "") | tostring),
+  (.NodeType // ""),
+  (.ApiHost // ""),
+  (.CertConfig.CertMode // "none"),
+  (.CertConfig.CertDomain // "")
+] | join(sep)),
+(nodes | map(select((.ApiHost // "") != "" and (.ApiKey // "") != "")) | unique_by([.ApiHost, .ApiKey])[] | [
+  "API",
+  .ApiHost,
+  .ApiKey
+] | join(sep)),
+(nodes | map(.CertConfig // empty) | map(select(((.CertMode // "none") | ascii_downcase) != "none" and (((.CertDomain // "") != "" and (.CertDomain // "") != "example.com") or ((.CertFile // "") != "")))) | unique_by([(.CertMode // ""), (.CertDomain // ""), (.CertFile // ""), (.KeyFile // ""), tojson])[] | [
+  "CERT",
+  (.CertMode // ""),
+  (.CertDomain // ""),
+  (.CertFile // ""),
+  (.KeyFile // ""),
+  tojson
+] | join(sep)),
+(nodes | map(.CertConfig // empty) | map(select((.CertFile // "") == "/etc/V2bX/fullchain.cer" and (.CertDomain // "") != "" and (.CertDomain // "") != "example.com")) | .[0] | if . then ["DEFAULT_CERT_DOMAIN", .CertDomain] | join(sep) else empty end),
+(
+  (nodes | map(.CertConfig // empty) | map(select(((.CertMode // "") | ascii_downcase) == "dns" or ((.DNSEnv // {}) | has("CLOUDFLARE_DNS_API_TOKEN")) or ((.DNSEnv // {}) | has("CF_DNS_API_TOKEN")) or ((.DNSEnv // {}) | has("CLOUDFLARE_API_KEY")))) | .[0]) // (nodes | map(.CertConfig // empty) | .[0])
+  | if . then [
+      "DNS",
+      (.Provider // "cloudflare"),
+      (.DNSEnv.CLOUDFLARE_DNS_API_TOKEN // .DNSEnv.CF_DNS_API_TOKEN // ""),
+      (.DNSEnv.CLOUDFLARE_EMAIL // ""),
+      (.DNSEnv.CLOUDFLARE_API_KEY // "")
+    ] | join(sep) else empty end
+)
+' "$cfg" 2>/dev/null
+        return $?
+    fi
+
+    # Fallback: minimal awk parser for environments without python3/jq
+    awk -v sep=$'\x1f' '
+        function extract_str(line, key,    p, s, r) {
+            p = index(line, "\"" key "\"")
+            if (p == 0) return ""
+            s = substr(line, p + length(key) + 2)
+            sub(/^[[:space:]]*:[[:space:]]*"/, "", s)
+            r = index(s, "\"")
+            if (r == 0) return ""
+            return substr(s, 1, r - 1)
+        }
+        function extract_num(line, key,    p, s) {
+            p = index(line, "\"" key "\"")
+            if (p == 0) return ""
+            s = substr(line, p + length(key) + 2)
+            sub(/^[[:space:]]*:[[:space:]]*/, "", s)
+            sub(/[^0-9].*$/, "", s)
+            return s
+        }
+        function emit_cert(cmode, cdomain, cfile, kfile, cemail, cprov, ctok, cem, cak,    sig, env_json, cert_json) {
+            if (tolower(cmode) == "none" || cmode == "") return
+            if (!((cdomain != "" && cdomain != "example.com") || cfile != "")) return
+            if (cfile == "") cfile = "/etc/V2bX/fullchain.cer"
+            if (kfile == "") kfile = "/etc/V2bX/cert.key"
+            if (cemail == "") cemail = "v2bx@github.com"
+            if (cprov == "") cprov = "cloudflare"
+            if (ctok != "") env_json = "{\"CLOUDFLARE_DNS_API_TOKEN\":\"" ctok "\"}"
+            else if (cem != "" && cak != "") env_json = "{\"CLOUDFLARE_EMAIL\":\"" cem "\",\"CLOUDFLARE_API_KEY\":\"" cak "\"}"
+            else env_json = "{\"EnvName\":\"env1\"}"
+            cert_json = "{\"CertMode\":\"" cmode "\",\"RejectUnknownSni\":false,\"CertDomain\":\"" cdomain "\",\"CertFile\":\"" cfile "\",\"KeyFile\":\"" kfile "\",\"Email\":\"" cemail "\",\"Provider\":\"" cprov "\",\"DNSEnv\":" env_json "}"
+            sig = cmode sep cdomain sep cfile sep kfile sep cert_json
+            if (!seen_cert[sig]++) print "CERT" sep cmode sep cdomain sep cfile sep kfile sep cert_json
+            if (cfile == "/etc/V2bX/fullchain.cer" && cdomain != "" && cdomain != "example.com" && def_dom == "") def_dom = cdomain
+        }
+        /"Nodes"[[:space:]]*:/ { in_nodes=1 }
+        in_nodes && /"Core"[[:space:]]*:/ {
+            if (has_node) {
+                print "NODE" sep core sep nid sep ntype sep host sep cmode sep cdomain
+                if (host != "" && key != "" && !seen_api[host sep key]++) print "API" sep host sep key
+                emit_cert(cmode, cdomain, cfile, kfile, cemail, cprov, n_cf_tok, n_cf_em, n_cf_ak)
+            }
+            has_node=1; core=extract_str($0, "Core"); nid=""; ntype=""; host=""; key=""; cmode="none"; cdomain=""; cfile=""; kfile=""; cemail=""; cprov=""; n_cf_tok=""; n_cf_em=""; n_cf_ak=""
+        }
+        in_nodes && /"ApiHost"[[:space:]]*:/ { host=extract_str($0, "ApiHost") }
+        in_nodes && /"ApiKey"[[:space:]]*:/ { key=extract_str($0, "ApiKey") }
+        in_nodes && /"NodeID"[[:space:]]*:/ { nid=extract_num($0, "NodeID") }
+        in_nodes && /"NodeType"[[:space:]]*:/ { ntype=extract_str($0, "NodeType") }
+        in_nodes && /"CertMode"[[:space:]]*:/ { cmode=extract_str($0, "CertMode") }
+        in_nodes && /"CertDomain"[[:space:]]*:/ { cdomain=extract_str($0, "CertDomain") }
+        in_nodes && /"CertFile"[[:space:]]*:/ { cfile=extract_str($0, "CertFile") }
+        in_nodes && /"KeyFile"[[:space:]]*:/ { kfile=extract_str($0, "KeyFile") }
+        in_nodes && /"Email"[[:space:]]*:/ { cemail=extract_str($0, "Email") }
+        in_nodes && /"Provider"[[:space:]]*:/ { cprov=extract_str($0, "Provider"); if (cprov != "" && dns_p == "") dns_p=cprov }
+        in_nodes && /"CLOUDFLARE_DNS_API_TOKEN"[[:space:]]*:/ { n_cf_tok=extract_str($0, "CLOUDFLARE_DNS_API_TOKEN"); if (n_cf_tok != "" && cf_tok == "") cf_tok=n_cf_tok }
+        in_nodes && /"CF_DNS_API_TOKEN"[[:space:]]*:/ { t=extract_str($0, "CF_DNS_API_TOKEN"); if (n_cf_tok == "") n_cf_tok=t; if (t != "" && cf_tok == "") cf_tok=t }
+        in_nodes && /"CLOUDFLARE_EMAIL"[[:space:]]*:/ { n_cf_em=extract_str($0, "CLOUDFLARE_EMAIL"); if (n_cf_em != "" && cf_em == "") cf_em=n_cf_em }
+        in_nodes && /"CLOUDFLARE_API_KEY"[[:space:]]*:/ { n_cf_ak=extract_str($0, "CLOUDFLARE_API_KEY"); if (n_cf_ak != "" && cf_ak == "") cf_ak=n_cf_ak }
+        END {
+            if (has_node) {
+                print "NODE" sep core sep nid sep ntype sep host sep cmode sep cdomain
+                if (host != "" && key != "" && !seen_api[host sep key]++) print "API" sep host sep key
+                emit_cert(cmode, cdomain, cfile, kfile, cemail, cprov, n_cf_tok, n_cf_em, n_cf_ak)
+            }
+            if (def_dom != "") print "DEFAULT_CERT_DOMAIN" sep def_dom
+            if (dns_p != "" || cf_tok != "" || cf_em != "" || cf_ak != "") {
+                print "DNS" sep (dns_p != "" ? dns_p : "cloudflare") sep cf_tok sep cf_em sep cf_ak
+            }
+        }
+    ' "$cfg" 2>/dev/null
+}
+
 load_saved_api_info() {
     saved_ApiHost=""
     saved_ApiKey=""
@@ -913,22 +1249,152 @@ load_saved_api_info() {
     saved_cf_token=""
     saved_cf_email=""
     saved_cf_api_key=""
-    local current_config="/etc/V2bX/config.json"
+    saved_cert_domain=""
+    saved_cert_file=""
+    saved_key_file=""
+    DEFAULT_CERTFILE_DOMAIN=""
+    SAVED_API_HOSTS=()
+    SAVED_API_KEYS=()
+    SAVED_CERT_MODES=()
+    SAVED_CERT_DOMAINS=()
+    SAVED_CERT_FILES=()
+    SAVED_CERT_KEY_FILES=()
+    SAVED_CERT_JSONS=()
+    EXISTING_NODE_IDS=()
+    EXISTING_NODES_SUMMARY=()
 
-    if [[ ! -s "${current_config}" ]]; then
-        return
+    local current_config="/etc/V2bX/config.json"
+    if [[ -s "${current_config}" ]]; then
+        local records
+        records=$(parse_existing_config_records "${current_config}")
+        if [[ -n "$records" ]]; then
+            local rec_type f1 f2 f3 f4 f5 f6
+            while IFS=$'\x1f' read -r rec_type f1 f2 f3 f4 f5 f6; do
+                case "$rec_type" in
+                    NODE)
+                        [[ -n "$f2" ]] && EXISTING_NODE_IDS+=("$f2")
+                        local cert_info="${f5:-none}"
+                        if [[ "${cert_info,,}" != "none" && -n "$f6" && "$f6" != "example.com" ]]; then
+                            cert_info="${cert_info} (${f6})"
+                        fi
+                        EXISTING_NODES_SUMMARY+=("Core=${f1:-?} | NodeID=${f2:-?} | 协议=${f3:-?} | 证书=${cert_info}")
+                        ;;
+                    API)
+                        register_saved_api "$f1" "$f2"
+                        ;;
+                    CERT)
+                        register_saved_cert "$f1" "$f2" "$f3" "$f4" "$f5"
+                        ;;
+                    DEFAULT_CERT_DOMAIN)
+                        [[ -n "$f1" ]] && DEFAULT_CERTFILE_DOMAIN="$f1"
+                        ;;
+                    DNS)
+                        [[ -n "$f1" ]] && saved_dns_provider="$f1"
+                        [[ -n "$f2" ]] && saved_cf_token="$f2"
+                        [[ -n "$f3" ]] && saved_cf_email="$f3"
+                        [[ -n "$f4" ]] && saved_cf_api_key="$f4"
+                        ;;
+                esac
+            done <<< "$records"
+        fi
     fi
 
-    saved_ApiHost=$(sed -n 's/.*"ApiHost":[[:space:]]*"\([^"]*\)".*/\1/p' "${current_config}" | head -n 1)
-    saved_ApiKey=$(sed -n 's/.*"ApiKey":[[:space:]]*"\([^"]*\)".*/\1/p' "${current_config}" | head -n 1)
+    # 若 config.json 中无可用证书配置，但磁盘已存在默认证书文件，则自动识别以便 file 模式复用
+    if [[ ${#SAVED_CERT_JSONS[@]} -eq 0 && -s "/etc/V2bX/fullchain.cer" && -s "/etc/V2bX/cert.key" ]]; then
+        local disk_domain
+        disk_domain=$(get_cert_domain_from_file "/etc/V2bX/fullchain.cer")
+        [[ -z "$disk_domain" ]] && disk_domain="example.com"
+        local disk_cert_json
+        disk_cert_json="{\"CertMode\":\"file\",\"RejectUnknownSni\":false,\"CertDomain\":\"$(json_escape "$disk_domain")\",\"CertFile\":\"/etc/V2bX/fullchain.cer\",\"KeyFile\":\"/etc/V2bX/cert.key\",\"Email\":\"v2bx@github.com\",\"Provider\":\"cloudflare\",\"DNSEnv\":{\"EnvName\":\"env1\"}}"
+        register_saved_cert "file" "$disk_domain" "/etc/V2bX/fullchain.cer" "/etc/V2bX/cert.key" "$disk_cert_json"
+    fi
+}
 
-    local p
-    p=$(sed -n 's/.*"Provider":[[:space:]]*"\([^"]*\)".*/\1/p' "${current_config}" | head -n 1)
-    [[ -n "$p" ]] && saved_dns_provider="$p"
-    saved_cf_token=$(sed -n 's/.*"CLOUDFLARE_DNS_API_TOKEN":[[:space:]]*"\([^"]*\)".*/\1/p' "${current_config}" | head -n 1)
-    [[ -z "$saved_cf_token" ]] && saved_cf_token=$(sed -n 's/.*"CF_DNS_API_TOKEN":[[:space:]]*"\([^"]*\)".*/\1/p' "${current_config}" | head -n 1)
-    saved_cf_email=$(sed -n 's/.*"CLOUDFLARE_EMAIL":[[:space:]]*"\([^"]*\)".*/\1/p' "${current_config}" | head -n 1)
-    saved_cf_api_key=$(sed -n 's/.*"CLOUDFLARE_API_KEY":[[:space:]]*"\([^"]*\)".*/\1/p' "${current_config}" | head -n 1)
+prompt_api_credentials() {
+    local allow_reuse="${1:-true}"
+    ApiHost=""
+    ApiKey=""
+
+    if [[ "$allow_reuse" == "true" && ${#SAVED_API_HOSTS[@]} -eq 1 ]]; then
+        echo -e "${yellow}检测到已保存的面板配置：${plain}"
+        echo -e "  机场网址: ${green}${SAVED_API_HOSTS[0]}${plain}"
+        echo -e "  API Key : ${green}$(mask_secret "${SAVED_API_KEYS[0]}")${plain}"
+        read -rp "是否直接复用该机场网址和密钥？(y/n，默认y): " reuse_api
+        reuse_api=$(trim_whitespace "$reuse_api")
+        if [[ -z "$reuse_api" || "$reuse_api" == "y" || "$reuse_api" == "Y" ]]; then
+            ApiHost="${SAVED_API_HOSTS[0]}"
+            ApiKey="${SAVED_API_KEYS[0]}"
+            echo -e "${green}已复用面板配置：${ApiHost}${plain}"
+            return 0
+        fi
+    elif [[ "$allow_reuse" == "true" && ${#SAVED_API_HOSTS[@]} -gt 1 ]]; then
+        echo -e "${yellow}检测到已保存的多个面板配置：${plain}"
+        local idx
+        for idx in "${!SAVED_API_HOSTS[@]}"; do
+            echo -e "  ${green}$((idx + 1)).${plain} ${SAVED_API_HOSTS[$idx]} (密钥: $(mask_secret "${SAVED_API_KEYS[$idx]}"))"
+        done
+        echo -e "  ${green}0.${plain} 手动输入新的机场网址和密钥"
+        while true; do
+            read -rp "请选择要复用的面板 [默认1]: " api_choice
+            api_choice=$(trim_whitespace "$api_choice")
+            [[ -z "$api_choice" ]] && api_choice="1"
+            if [[ "$api_choice" == "0" ]]; then
+                break
+            elif [[ "$api_choice" =~ ^[0-9]+$ ]] && [[ "$api_choice" -ge 1 && "$api_choice" -le ${#SAVED_API_HOSTS[@]} ]]; then
+                ApiHost="${SAVED_API_HOSTS[$((api_choice - 1))]}"
+                ApiKey="${SAVED_API_KEYS[$((api_choice - 1))]}"
+                echo -e "${green}已复用面板配置：${ApiHost}${plain}"
+                return 0
+            else
+                echo -e "${red}无效选择，请输入 0-${#SAVED_API_HOSTS[@]}${plain}"
+            fi
+        done
+    fi
+
+    echo -e "${yellow}提示：支持直接粘贴「网址 密钥」(可用空格、制表符、逗号或竖线分隔)，也可以分开输入${plain}"
+    local api_input=""
+    if [[ -n "$saved_ApiHost" ]]; then
+        read -rp "请输入机场网址和API Key (直接回车复用 ${saved_ApiHost}): " api_input
+    else
+        read -rp "请输入机场网址和API Key：" api_input
+    fi
+    api_input=$(trim_whitespace "$api_input")
+
+    if [[ -z "$api_input" ]]; then
+        if [[ -n "$saved_ApiHost" && -n "$saved_ApiKey" ]]; then
+            ApiHost="$saved_ApiHost"
+            ApiKey="$saved_ApiKey"
+            echo -e "${green}已复用面板配置：${ApiHost}${plain}"
+            return 0
+        fi
+        echo -e "${red}未输入机场网址，已取消${plain}"
+        return 1
+    fi
+
+    if [[ "$api_input" =~ ^([^[:space:],|，]+)[[:space:],|，]+(.+)$ ]]; then
+        ApiHost=$(trim_whitespace "${BASH_REMATCH[1]}")
+        ApiKey=$(trim_whitespace "${BASH_REMATCH[2]}")
+        echo -e "${green}已自动拆分：站点=${ApiHost} 密钥=$(mask_secret "$ApiKey")${plain}"
+    else
+        ApiHost="$api_input"
+        if [[ -n "$saved_ApiKey" ]]; then
+            read -rp "请输入面板对接API Key (回车复用已有密钥): " ApiKey
+            ApiKey=$(trim_whitespace "$ApiKey")
+            [[ -z "$ApiKey" ]] && ApiKey="$saved_ApiKey"
+        else
+            read -rp "请输入面板对接API Key：" ApiKey
+            ApiKey=$(trim_whitespace "$ApiKey")
+        fi
+        if [[ -z "$ApiKey" ]]; then
+            echo -e "${red}未输入 API Key，已取消${plain}"
+            return 1
+        fi
+    fi
+
+    saved_ApiHost="$ApiHost"
+    saved_ApiKey="$ApiKey"
+    register_saved_api "$ApiHost" "$ApiKey"
+    return 0
 }
 
 configure_dns_cert_params() {
@@ -1029,55 +1495,242 @@ configure_dns_cert_params() {
     fi
 }
 
-add_node_config() {
-    echo -e "${green}请选择节点核心类型：${plain}"
-    echo -e "${green}1. xray${plain}"
-    echo -e "${green}2. singbox${plain}"
-    echo -e "${green}3. hysteria2${plain}"
-    read -rp "请输入：" core_type
-    if [ "$core_type" == "1" ]; then
-        core="xray"
-        core_xray=true
-    elif [ "$core_type" == "2" ]; then
-        core="sing"
-        core_sing=true
-    elif [ "$core_type" == "3" ]; then
-        core="hysteria2"
-        core_hysteria2=true
-    else
-        echo "无效的选择。请选择 1 2 3。"
-        continue
+configure_node_cert() {
+    local is_reality="$1"
+    local is_tls="$2"
+
+    certmode="none"
+    certdomain="example.com"
+    certfile="/etc/V2bX/fullchain.cer"
+    keyfile="/etc/V2bX/cert.key"
+    cert_email="v2bx@github.com"
+    cert_provider="cloudflare"
+    dns_env_block='                    "EnvName": "env1"'
+    dns_configured=false
+    cert_config_block=""
+
+    if [[ "$is_reality" == "y" || "$is_reality" == "Y" || ( "$is_tls" != "y" && "$is_tls" != "Y" ) ]]; then
+        cert_config_block=$(cat <<EOF
+{
+                "CertMode": "none",
+                "RejectUnknownSni": false,
+                "CertDomain": "example.com",
+                "CertFile": "/etc/V2bX/fullchain.cer",
+                "KeyFile": "/etc/V2bX/cert.key",
+                "Email": "v2bx@github.com",
+                "Provider": "cloudflare",
+                "DNSEnv": {
+                    "EnvName": "env1"
+                }
+            }
+EOF
+)
+        return 0
     fi
+
+    # 优先提供复用已有证书配置
+    if [[ ${#SAVED_CERT_JSONS[@]} -eq 1 ]]; then
+        echo -e "${yellow}检测到已有证书配置：${plain}"
+        echo -e "  模式: ${green}${SAVED_CERT_MODES[0]}${plain} | 域名: ${green}${SAVED_CERT_DOMAINS[0]}${plain} | 证书: ${green}${SAVED_CERT_FILES[0]}${plain}"
+        read -rp "是否直接复用该证书配置？(y/n，默认y): " reuse_cert
+        reuse_cert=$(trim_whitespace "$reuse_cert")
+        if [[ -z "$reuse_cert" || "$reuse_cert" == "y" || "$reuse_cert" == "Y" ]]; then
+            certmode="${SAVED_CERT_MODES[0]}"
+            certdomain="${SAVED_CERT_DOMAINS[0]}"
+            certfile="${SAVED_CERT_FILES[0]}"
+            keyfile="${SAVED_CERT_KEY_FILES[0]}"
+            cert_config_block=$(format_cert_config_block "${SAVED_CERT_JSONS[0]}")
+            echo -e "${green}已复用已有证书配置 (${certmode} / ${certdomain})${plain}"
+            return 0
+        fi
+    elif [[ ${#SAVED_CERT_JSONS[@]} -gt 1 ]]; then
+        echo -e "${yellow}检测到已有的多个证书配置：${plain}"
+        local idx
+        for idx in "${!SAVED_CERT_JSONS[@]}"; do
+            echo -e "  ${green}$((idx + 1)).${plain} 模式: ${SAVED_CERT_MODES[$idx]} | 域名: ${SAVED_CERT_DOMAINS[$idx]} | 证书: ${SAVED_CERT_FILES[$idx]}"
+        done
+        echo -e "  ${green}0.${plain} 手动配置新证书"
+        while true; do
+            read -rp "请选择要复用的证书 [默认1]: " cert_choice
+            cert_choice=$(trim_whitespace "$cert_choice")
+            [[ -z "$cert_choice" ]] && cert_choice="1"
+            if [[ "$cert_choice" == "0" ]]; then
+                break
+            elif [[ "$cert_choice" =~ ^[0-9]+$ ]] && [[ "$cert_choice" -ge 1 && "$cert_choice" -le ${#SAVED_CERT_JSONS[@]} ]]; then
+                local ci=$((cert_choice - 1))
+                certmode="${SAVED_CERT_MODES[$ci]}"
+                certdomain="${SAVED_CERT_DOMAINS[$ci]}"
+                certfile="${SAVED_CERT_FILES[$ci]}"
+                keyfile="${SAVED_CERT_KEY_FILES[$ci]}"
+                cert_config_block=$(format_cert_config_block "${SAVED_CERT_JSONS[$ci]}")
+                echo -e "${green}已复用已有证书配置 (${certmode} / ${certdomain})${plain}"
+                return 0
+            else
+                echo -e "${red}无效选择，请输入 0-${#SAVED_CERT_JSONS[@]}${plain}"
+            fi
+        done
+    fi
+
+    echo -e "${yellow}请选择证书申请模式：${plain}"
+    echo -e "${green}1. http模式自动申请，节点域名已正确解析${plain}"
+    echo -e "${green}2. dns模式自动申请，需填入正确域名服务商API参数${plain}"
+    echo -e "${green}3. self模式，自签证书${plain}"
+    echo -e "${green}4. file模式，使用已有证书文件${plain}"
+    while true; do
+        read -rp "请输入 [1-4]: " certmode_choice
+        certmode_choice=$(trim_whitespace "$certmode_choice")
+        case "$certmode_choice" in
+            1 ) certmode="http"; break ;;
+            2 ) certmode="dns"; break ;;
+            3 ) certmode="self"; break ;;
+            4 ) certmode="file"; break ;;
+            * ) echo -e "${red}无效的选择，请输入 1-4。${plain}" ;;
+        esac
+    done
+
+    if [[ -n "$saved_cert_domain" && "$saved_cert_domain" != "example.com" ]]; then
+        read -rp "请输入节点证书域名 (直接回车默认 ${saved_cert_domain}): " input_domain
+        input_domain=$(trim_whitespace "$input_domain")
+        certdomain="${input_domain:-$saved_cert_domain}"
+    else
+        read -rp "请输入节点证书域名(example.com)：" input_domain
+        input_domain=$(trim_whitespace "$input_domain")
+        certdomain="${input_domain:-example.com}"
+    fi
+
+    if [[ "$certmode" == "file" ]]; then
+        local def_cf="${saved_cert_file:-/etc/V2bX/fullchain.cer}"
+        local def_kf="${saved_key_file:-/etc/V2bX/cert.key}"
+        read -rp "请输入证书文件路径 (直接回车默认 ${def_cf}): " input_cf
+        input_cf=$(trim_whitespace "$input_cf")
+        certfile="${input_cf:-$def_cf}"
+        read -rp "请输入私钥文件路径 (直接回车默认 ${def_kf}): " input_kf
+        input_kf=$(trim_whitespace "$input_kf")
+        keyfile="${input_kf:-$def_kf}"
+    else
+        # 若已有同域名证书路径则直接沿用；若默认路径已被其他域名占用则自动分配独立路径防止冲突
+        local matched_idx=-1 i
+        for i in "${!SAVED_CERT_DOMAINS[@]}"; do
+            if [[ "${SAVED_CERT_DOMAINS[$i]}" == "$certdomain" && -n "${SAVED_CERT_FILES[$i]}" && -n "${SAVED_CERT_KEY_FILES[$i]}" ]]; then
+                matched_idx=$i
+                break
+            fi
+        done
+        if [[ $matched_idx -ge 0 ]]; then
+            certfile="${SAVED_CERT_FILES[$matched_idx]}"
+            keyfile="${SAVED_CERT_KEY_FILES[$matched_idx]}"
+        elif [[ -n "$DEFAULT_CERTFILE_DOMAIN" && "$DEFAULT_CERTFILE_DOMAIN" != "$certdomain" && "$certdomain" != "example.com" ]]; then
+            local safe_dom="${certdomain//\*/wildcard}"
+            safe_dom="${safe_dom//\//_}"
+            certfile="/etc/V2bX/${safe_dom}.cer"
+            keyfile="/etc/V2bX/${safe_dom}.key"
+            echo -e "${yellow}检测到默认证书路径已被 ${DEFAULT_CERTFILE_DOMAIN} 使用，已为 ${certdomain} 分配独立证书路径：${certfile}${plain}"
+        fi
+    fi
+
+    if [[ "$certmode" == "dns" ]]; then
+        configure_dns_cert_params
+        if [[ "$dns_configured" != true ]]; then
+            echo -e "${red}未填写 DNS API 凭据，请手动修改配置文件后重启V2bX！${plain}"
+        fi
+    elif [[ "$certmode" == "file" ]]; then
+        if [[ ! -s "$certfile" || ! -s "$keyfile" ]]; then
+            echo -e "${yellow}提示：当前证书文件 ${certfile} 或私钥 ${keyfile} 尚不存在，请确保重启前已放置好证书文件${plain}"
+        fi
+    elif [[ "$certmode" != "http" && "$certmode" != "self" ]]; then
+        echo -e "${red}请手动修改配置文件后重启V2bX！${plain}"
+    fi
+
+    cert_config_block=$(cat <<EOF
+{
+                "CertMode": "$(json_escape "$certmode")",
+                "RejectUnknownSni": false,
+                "CertDomain": "$(json_escape "$certdomain")",
+                "CertFile": "$(json_escape "$certfile")",
+                "KeyFile": "$(json_escape "$keyfile")",
+                "Email": "$(json_escape "$cert_email")",
+                "Provider": "$(json_escape "$cert_provider")",
+                "DNSEnv": {
+${dns_env_block}
+                }
+            }
+EOF
+)
+
+    # 注册到当前会话缓存，方便同一轮继续新增节点时直接复用
+    local compact_new_cert
+    if command -v python3 >/dev/null 2>&1; then
+        compact_new_cert=$(python3 -c 'import json,sys; print(json.dumps(json.loads(sys.stdin.read()), ensure_ascii=False, separators=(",",":")))' <<< "$cert_config_block" 2>/dev/null)
+    elif command -v jq >/dev/null 2>&1; then
+        compact_new_cert=$(jq -c '.' <<< "$cert_config_block" 2>/dev/null)
+    else
+        compact_new_cert=$(printf '%s' "$cert_config_block" | tr '\n' ' ' | sed -E 's/[[:space:]]+/ /g')
+    fi
+    [[ -n "$compact_new_cert" ]] && register_saved_cert "$certmode" "$certdomain" "$certfile" "$keyfile" "$compact_new_cert"
+}
+
+add_node_config() {
+    while true; do
+        echo -e "${green}请选择节点核心类型：${plain}"
+        echo -e "${green}1. xray${plain}"
+        echo -e "${green}2. singbox${plain}"
+        echo -e "${green}3. hysteria2${plain}"
+        read -rp "请输入：" core_type
+        core_type=$(trim_whitespace "$core_type")
+        if [ "$core_type" == "1" ]; then
+            core="xray"
+            core_xray=true
+            break
+        elif [ "$core_type" == "2" ]; then
+            core="sing"
+            core_sing=true
+            break
+        elif [ "$core_type" == "3" ]; then
+            core="hysteria2"
+            core_hysteria2=true
+            break
+        else
+            echo -e "${red}无效的选择，请输入 1、2 或 3。${plain}"
+        fi
+    done
+
     while true; do
         read -rp "请输入节点Node ID：" NodeID
+        NodeID=$(trim_whitespace "$NodeID")
         # 判断NodeID是否为正整数
         if [[ "$NodeID" =~ ^[0-9]+$ ]]; then
+            if array_contains "$NodeID" "${EXISTING_NODE_IDS[@]}"; then
+                echo -e "${yellow}警告：NodeID ${NodeID} 已存在于当前配置中。${plain}"
+                confirm "是否仍要使用 NodeID ${NodeID}" "n"
+                if [[ $? != 0 ]]; then
+                    continue
+                fi
+            fi
             break  # 输入正确，退出循环
         else
             echo "错误：请输入正确的数字作为Node ID。"
         fi
     done
 
-    if [ "$core_hysteria2" = true ] && [ "$core_xray" = false ] && [ "$core_sing" = false ]; then
+    if [ "$core" == "hysteria2" ]; then
         NodeType="hysteria2"
+        echo -e "${green}hysteria2 核心自动使用 hysteria2 协议${plain}"
     else
         echo -e "${yellow}请选择节点传输协议：${plain}"
         echo -e "${green}1. Shadowsocks${plain}"
         echo -e "${green}2. Vless${plain}"
         echo -e "${green}3. Vmess${plain}"
-        if [ "$core_sing" == true ]; then
+        if [ "$core" == "sing" ]; then
             echo -e "${green}4. Hysteria${plain}"
             echo -e "${green}5. Hysteria2${plain}"
         fi
-        if [ "$core_hysteria2" == true ] && [ "$core_sing" = false ]; then
-            echo -e "${green}5. Hysteria2${plain}"
-        fi
-        echo -e "${green}6. Trojan${plain}"  
-        if [ "$core_sing" == true ]; then
+        echo -e "${green}6. Trojan${plain}"
+        if [ "$core" == "sing" ]; then
             echo -e "${green}7. Tuic${plain}"
             echo -e "${green}8. AnyTLS${plain}"
         fi
         read -rp "请输入：" NodeType
+        NodeType=$(trim_whitespace "$NodeType")
         case "$NodeType" in
             1 ) NodeType="shadowsocks" ;;
             2 ) NodeType="vless" ;;
@@ -1094,56 +1747,35 @@ add_node_config() {
     isreality=""
     istls=""
     if [ "$NodeType" == "vless" ]; then
-        read -rp "请选择是否为reality节点？(y/n)" isreality
+        read -rp "请选择是否为reality节点？(y/n): " isreality
     elif [ "$NodeType" == "hysteria" ] || [ "$NodeType" == "hysteria2" ] || [ "$NodeType" == "tuic" ] || [ "$NodeType" == "anytls" ]; then
         fastopen=false
         istls="y"
     fi
 
-    if [[ "$isreality" != "y" && "$isreality" != "Y" &&  "$istls" != "y" ]]; then
-        read -rp "请选择是否进行TLS配置？(y/n)" istls
+    if [[ "$isreality" != "y" && "$isreality" != "Y" && "$istls" != "y" ]]; then
+        read -rp "请选择是否进行TLS配置？(y/n): " istls
     fi
 
-    certmode="none"
-    certdomain="example.com"
-    cert_email="v2bx@github.com"
-    cert_provider="cloudflare"
-    dns_env_block='                    "EnvName": "env1"'
-    dns_configured=false
-    if [[ "$isreality" != "y" && "$isreality" != "Y" && ( "$istls" == "y" || "$istls" == "Y" ) ]]; then
-        echo -e "${yellow}请选择证书申请模式：${plain}"
-        echo -e "${green}1. http模式自动申请，节点域名已正确解析${plain}"
-        echo -e "${green}2. dns模式自动申请，需填入正确域名服务商API参数${plain}"
-        echo -e "${green}3. self模式，自签证书或提供已有证书文件${plain}"
-        read -rp "请输入：" certmode
-        case "$certmode" in
-            1 ) certmode="http" ;;
-            2 ) certmode="dns" ;;
-            3 ) certmode="self" ;;
-        esac
-        read -rp "请输入节点证书域名(example.com)：" certdomain
-        certdomain=$(trim_whitespace "$certdomain")
-        if [ "$certmode" == "dns" ]; then
-            configure_dns_cert_params
-            if [ "$dns_configured" != true ]; then
-                echo -e "${red}未填写 DNS API 凭据，请手动修改配置文件后重启V2bX！${plain}"
-            fi
-        elif [ "$certmode" != "http" ]; then
-            echo -e "${red}请手动修改配置文件后重启V2bX！${plain}"
-        fi
-    fi
+    configure_node_cert "$isreality" "$istls"
+
     ipv6_support=$(check_ipv6_support)
     listen_ip="0.0.0.0"
     if [ "$ipv6_support" -eq 1 ]; then
         listen_ip="::"
     fi
+
+    local esc_host esc_key
+    esc_host=$(json_escape "$ApiHost")
+    esc_key=$(json_escape "$ApiKey")
+
     node_config=""
-    if [ "$core_type" == "1" ]; then 
-    node_config=$(cat <<EOF
+    if [ "$core_type" == "1" ]; then
+        node_config=$(cat <<EOF
 {
             "Core": "$core",
-            "ApiHost": "$ApiHost",
-            "ApiKey": "$ApiKey",
+            "ApiHost": "$esc_host",
+            "ApiKey": "$esc_key",
             "NodeID": $NodeID,
             "NodeType": "$NodeType",
             "Timeout": 30,
@@ -1155,27 +1787,16 @@ add_node_config() {
             "EnableUot": true,
             "EnableTFO": true,
             "DNSType": "UseIPv4",
-            "CertConfig": {
-                "CertMode": "$certmode",
-                "RejectUnknownSni": false,
-                "CertDomain": "$certdomain",
-                "CertFile": "/etc/V2bX/fullchain.cer",
-                "KeyFile": "/etc/V2bX/cert.key",
-                "Email": "$cert_email",
-                "Provider": "$cert_provider",
-                "DNSEnv": {
-${dns_env_block}
-                }
-            }
+            "CertConfig": ${cert_config_block}
         },
 EOF
 )
     elif [ "$core_type" == "2" ]; then
-    node_config=$(cat <<EOF
+        node_config=$(cat <<EOF
 {
             "Core": "$core",
-            "ApiHost": "$ApiHost",
-            "ApiKey": "$ApiKey",
+            "ApiHost": "$esc_host",
+            "ApiKey": "$esc_key",
             "NodeID": $NodeID,
             "NodeType": "$NodeType",
             "Timeout": 30,
@@ -1185,27 +1806,16 @@ EOF
             "MinReportTraffic": 0,
             "TCPFastOpen": $fastopen,
             "SniffEnabled": true,
-            "CertConfig": {
-                "CertMode": "$certmode",
-                "RejectUnknownSni": false,
-                "CertDomain": "$certdomain",
-                "CertFile": "/etc/V2bX/fullchain.cer",
-                "KeyFile": "/etc/V2bX/cert.key",
-                "Email": "$cert_email",
-                "Provider": "$cert_provider",
-                "DNSEnv": {
-${dns_env_block}
-                }
-            }
+            "CertConfig": ${cert_config_block}
         },
 EOF
 )
     elif [ "$core_type" == "3" ]; then
-    node_config=$(cat <<EOF
+        node_config=$(cat <<EOF
 {
             "Core": "$core",
-            "ApiHost": "$ApiHost",
-            "ApiKey": "$ApiKey",
+            "ApiHost": "$esc_host",
+            "ApiKey": "$esc_key",
             "NodeID": $NodeID,
             "NodeType": "$NodeType",
             "Hysteria2ConfigPath": "/etc/V2bX/hy2config.yaml",
@@ -1214,179 +1824,24 @@ EOF
             "SendIP": "0.0.0.0",
             "DeviceOnlineMinTraffic": 200,
             "MinReportTraffic": 0,
-            "CertConfig": {
-                "CertMode": "$certmode",
-                "RejectUnknownSni": false,
-                "CertDomain": "$certdomain",
-                "CertFile": "/etc/V2bX/fullchain.cer",
-                "KeyFile": "/etc/V2bX/cert.key",
-                "Email": "$cert_email",
-                "Provider": "$cert_provider",
-                "DNSEnv": {
-${dns_env_block}
-                }
-            }
+            "CertConfig": ${cert_config_block}
         },
 EOF
 )
     fi
     nodes_config+=("$node_config")
+    EXISTING_NODE_IDS+=("$NodeID")
+    local added_cert_desc="${certmode}"
+    if [[ "${certmode,,}" != "none" && -n "$certdomain" && "$certdomain" != "example.com" ]]; then
+        added_cert_desc="${certmode} (${certdomain})"
+    fi
+    ADDED_NODES_SUMMARY+=("Core=${core} | NodeID=${NodeID} | 协议=${NodeType} | 证书=${added_cert_desc}")
 }
 
-generate_config_file() {
-    echo -e "${yellow}V2bX 配置文件生成向导${plain}"
-    echo -e "${red}请阅读以下注意事项：${plain}"
-    echo -e "${red}1. 目前该功能正处测试阶段${plain}"
-    echo -e "${red}2. 生成的配置文件会保存到 /etc/V2bX/config.json${plain}"
-    echo -e "${red}3. 原来的配置文件会保存到 /etc/V2bX/config.json.bak${plain}"
-    echo -e "${red}4. 目前仅部分支持TLS${plain}"
-    echo -e "${red}5. 使用此功能生成的配置文件会自带审计${plain}"
-    echo -e "${green}已自动确认继续...${plain}"
-
-    nodes_config=()
-    first_node=true
-    core_xray=false
-    core_sing=false
-    fixed_api_info=false
-    check_api=false
-    load_saved_api_info
-    
-    while true; do
-        if [ "$first_node" = true ]; then
-            if [[ -n "${saved_ApiHost}" && -n "${saved_ApiKey}" ]]; then
-                read -rp "机场网址 (回车直接复用 ${saved_ApiHost}): " ApiHost
-                [[ -z "${ApiHost}" ]] && ApiHost="${saved_ApiHost}"
-                read -rp "API Key (回车直接复用已有密钥): " ApiKey
-                [[ -z "${ApiKey}" ]] && ApiKey="${saved_ApiKey}"
-            else
-                echo -e "${yellow}提示：支持直接粘贴「网址 密钥」(可用空格、制表符、逗号或竖线分隔)，也可以分开输入${plain}"
-                read -rp "请输入机场网址和API Key：" api_input
-                if [[ "$api_input" =~ ^[[:space:]]*([^[:space:],|，]+)[[:space:],|，]+(.+)$ ]]; then
-                    ApiHost="${BASH_REMATCH[1]}"
-                    ApiKey="${BASH_REMATCH[2]}"
-                    ApiHost="$(echo "$ApiHost" | xargs)"
-                    ApiKey="$(echo "$ApiKey" | xargs)"
-                    echo -e "${green}已自动拆分：站点=${ApiHost} 密钥=${ApiKey}${plain}"
-                elif [[ -n "$api_input" ]]; then
-                    ApiHost="$(echo "$api_input" | xargs)"
-                    read -rp "请输入面板对接API Key：" ApiKey
-                    ApiKey="$(echo "$ApiKey" | xargs)"
-                else
-                    echo -e "${red}未输入机场网址，已退出${plain}"
-                    exit 0
-                fi
-                read -rp "是否设置固定的机场网址和API Key？(y/n，默认y): " fixed_api
-                [[ -z "$fixed_api" ]] && fixed_api="y"
-            fi
-            saved_ApiHost="${ApiHost}"
-            saved_ApiKey="${ApiKey}"
-            if [ "$fixed_api" = "y" ] || [ "$fixed_api" = "Y" ]; then
-                fixed_api_info=true
-                echo -e "${green}成功固定站点与密钥配置${plain}"
-            fi
-            first_node=false
-            add_node_config
-        else
-            read -rp "是否继续添加节点配置？(回车继续，输入n或no退出)" continue_adding_node
-            if [[ "$continue_adding_node" =~ ^[Nn][Oo]? ]]; then
-                break
-            elif [ "$fixed_api_info" = false ] && [[ -n "${saved_ApiHost}" && -n "${saved_ApiKey}" ]]; then
-                ApiHost="${saved_ApiHost}"
-                ApiKey="${saved_ApiKey}"
-                echo -e "${green}复用已有机场网址与密钥配置${plain}"
-            elif [ "$fixed_api_info" = false ]; then
-                echo -e "${yellow}提示：支持直接粘贴「网址 密钥」(可用空格、制表符、逗号或竖线分隔)，也可以分开输入${plain}"
-                read -rp "请输入机场网址和API Key：" api_input
-                if [[ "$api_input" =~ ^[[:space:]]*([^[:space:],|]+)[[:space:],|]+(.+)$ ]]; then
-                    ApiHost="${BASH_REMATCH[1]}"
-                    ApiKey="${BASH_REMATCH[2]}"
-                    ApiHost="$(echo "$ApiHost" | xargs)"
-                    ApiKey="$(echo "$ApiKey" | xargs)"
-                    echo -e "${green}已自动拆分：站点=${ApiHost} 密钥=${ApiKey}${plain}"
-                elif [[ -n "$api_input" ]]; then
-                    ApiHost="$(echo "$api_input" | xargs)"
-                    read -rp "请输入面板对接API Key：" ApiKey
-                    ApiKey="$(echo "$ApiKey" | xargs)"
-                fi
-                saved_ApiHost="${ApiHost}"
-                saved_ApiKey="${ApiKey}"
-            fi
-            add_node_config
-        fi
-    done
-
-    # 初始化核心配置数组
-    cores_config="["
-
-    # 检查并添加xray核心配置
-    if [ "$core_xray" = true ]; then
-        cores_config+="
-    {
-        \"Type\": \"xray\",
-        \"Log\": {
-            \"Level\": \"error\",
-            \"ErrorPath\": \"/etc/V2bX/error.log\"
-        },
-        \"OutboundConfigPath\": \"/etc/V2bX/custom_outbound.json\",
-        \"RouteConfigPath\": \"/etc/V2bX/route.json\"
-    },"
-    fi
-
-    # 检查并添加sing核心配置
-    if [ "$core_sing" = true ]; then
-        cores_config+="
-    {
-        \"Type\": \"sing\",
-        \"Log\": {
-            \"Level\": \"error\",
-            \"Timestamp\": true
-        },
-        \"NTP\": {
-            \"Enable\": false,
-            \"Server\": \"time.apple.com\",
-            \"ServerPort\": 0
-        },
-        \"OriginalPath\": \"/etc/V2bX/sing_origin.json\"
-    },"
-    fi
-
-    # 检查并添加hysteria2核心配置
-    if [ "$core_hysteria2" = true ]; then
-        cores_config+="
-    {
-        \"Type\": \"hysteria2\",
-        \"Log\": {
-            \"Level\": \"error\"
-        }
-    },"
-    fi
-
-    # 移除最后一个逗号并关闭数组
-    cores_config+="]"
-    cores_config=$(echo "$cores_config" | sed 's/},]$/}]/')
-
-    # 切换到配置文件目录
-    cd /etc/V2bX
-    
-    # 备份旧的配置文件
-    mv config.json config.json.bak
-    nodes_config_str="${nodes_config[*]}"
-    formatted_nodes_config="${nodes_config_str%,}"
-
-    # 创建 config.json 文件
-    cat <<EOF > /etc/V2bX/config.json
-{
-    "Log": {
-        "Level": "error",
-        "Output": ""
-    },
-    "Cores": $cores_config,
-    "Nodes": [$formatted_nodes_config]
-}
-EOF
-    
-    # 创建 custom_outbound.json 文件
-    cat <<EOF > /etc/V2bX/custom_outbound.json
+write_xray_support_files() {
+    local force="${1:-false}"
+    if [[ "$force" == "true" || ! -s /etc/V2bX/custom_outbound.json ]]; then
+        cat <<EOF > /etc/V2bX/custom_outbound.json
     [
         {
             "tag": "IPv4_out",
@@ -1408,9 +1863,10 @@ EOF
         }
     ]
 EOF
-    
-    # 创建 route.json 文件
-    cat <<EOF > /etc/V2bX/route.json
+    fi
+
+    if [[ "$force" == "true" || ! -s /etc/V2bX/route.json ]]; then
+        cat <<EOF > /etc/V2bX/route.json
     {
         "domainStrategy": "AsIs",
         "rules": [
@@ -1470,14 +1926,18 @@ EOF
         ]
     }
 EOF
-
-    ipv6_support=$(check_ipv6_support)
-    dnsstrategy="ipv4_only"
-    if [ "$ipv6_support" -eq 1 ]; then
-        dnsstrategy="prefer_ipv4"
     fi
-    # 创建 sing_origin.json 文件
-    cat <<EOF > /etc/V2bX/sing_origin.json
+}
+
+write_sing_support_files() {
+    local force="${1:-false}"
+    if [[ "$force" == "true" || ! -s /etc/V2bX/sing_origin.json ]]; then
+        local ipv6_support dnsstrategy="ipv4_only"
+        ipv6_support=$(check_ipv6_support)
+        if [ "$ipv6_support" -eq 1 ]; then
+            dnsstrategy="prefer_ipv4"
+        fi
+        cat <<EOF > /etc/V2bX/sing_origin.json
 {
   "dns": {
     "servers": [
@@ -1550,9 +2010,13 @@ EOF
   }
 }
 EOF
+    fi
+}
 
-    # 创建 hy2config.yaml 文件           
-    cat <<EOF > /etc/V2bX/hy2config.yaml
+write_hy2_support_files() {
+    local force="${1:-false}"
+    if [[ "$force" == "true" || ! -s /etc/V2bX/hy2config.yaml ]]; then
+        cat <<EOF > /etc/V2bX/hy2config.yaml
 quic:
   initStreamReceiveWindow: 8388608
   maxStreamReceiveWindow: 8388608
@@ -1560,7 +2024,7 @@ quic:
   maxConnReceiveWindow: 20971520
   maxIdleTimeout: 30s
   maxIncomingStreams: 1024
-  disablePathMTUDiscovery: false
+  disablePathMTUDiscovery: true
 ignoreClientBandwidth: false
 disableUDP: false
 udpIdleTimeout: 60s
@@ -1574,6 +2038,483 @@ acl:
 masquerade:
   type: 404
 EOF
+    fi
+}
+
+build_cores_json_array() {
+    local want_xray="${1:-false}"
+    local want_sing="${2:-false}"
+    local want_hy2="${3:-false}"
+    local out="["
+    local first=true
+
+    if [[ "$want_xray" == "true" ]]; then
+        [[ "$first" == "false" ]] && out+=","
+        first=false
+        out+='
+    {
+        "Type": "xray",
+        "Log": {
+            "Level": "error",
+            "ErrorPath": "/etc/V2bX/error.log"
+        },
+        "OutboundConfigPath": "/etc/V2bX/custom_outbound.json",
+        "RouteConfigPath": "/etc/V2bX/route.json"
+    }'
+    fi
+
+    if [[ "$want_sing" == "true" ]]; then
+        [[ "$first" == "false" ]] && out+=","
+        first=false
+        out+='
+    {
+        "Type": "sing",
+        "Log": {
+            "Level": "error",
+            "Timestamp": true
+        },
+        "NTP": {
+            "Enable": false,
+            "Server": "time.apple.com",
+            "ServerPort": 0
+        },
+        "OriginalPath": "/etc/V2bX/sing_origin.json"
+    }'
+    fi
+
+    if [[ "$want_hy2" == "true" ]]; then
+        [[ "$first" == "false" ]] && out+=","
+        first=false
+        out+='
+    {
+        "Type": "hysteria2",
+        "Log": {
+            "Level": "error"
+        }
+    }'
+    fi
+
+    out+=$'\n]'
+    printf '%s' "$out"
+}
+
+merge_nodes_into_config() {
+    local cfg_file="/etc/V2bX/config.json"
+    local nodes_config_str="${nodes_config[*]}"
+    local formatted_nodes_config="${nodes_config_str%,}"
+    local new_nodes_json="[${formatted_nodes_config}]"
+    local new_cores_json
+    new_cores_json=$(build_cores_json_array "$core_xray" "$core_sing" "$core_hysteria2")
+
+    local tmp_nodes tmp_cores tmp_out
+    tmp_nodes=$(mktemp)
+    tmp_cores=$(mktemp)
+    tmp_out="${cfg_file}.tmp.$$"
+
+    printf '%s\n' "$new_nodes_json" > "$tmp_nodes"
+    printf '%s\n' "$new_cores_json" > "$tmp_cores"
+
+    local merge_rc=1
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$cfg_file" "$tmp_nodes" "$tmp_cores" "$tmp_out" <<'PY'
+import json, re, sys
+
+def strip_jsonc(text):
+    out = []
+    i, n = 0, len(text)
+    in_str = False
+    esc = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == '\\':
+                esc = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+        else:
+            if ch == '"':
+                in_str = True
+                out.append(ch)
+                i += 1
+            elif ch == '/' and i + 1 < n and text[i + 1] == '/':
+                i += 2
+                while i < n and text[i] != '\n':
+                    i += 1
+            elif ch == '/' and i + 1 < n and text[i + 1] == '*':
+                i += 2
+                while i + 1 < n and not (text[i] == '*' and text[i + 1] == '/'):
+                    i += 1
+                i += 2
+            else:
+                out.append(ch)
+                i += 1
+    cleaned = "".join(out)
+    cleaned = re.sub(r',(\s*[}\]])', r'\1', cleaned)
+    return cleaned
+
+cfg_path, nodes_path, cores_path, out_path = sys.argv[1:5]
+with open(cfg_path, "r", encoding="utf-8", errors="replace") as f:
+    raw = f.read()
+try:
+    cfg = json.loads(raw)
+except Exception:
+    cfg = json.loads(strip_jsonc(raw))
+
+with open(nodes_path, "r", encoding="utf-8") as f:
+    new_nodes = json.load(f)
+with open(cores_path, "r", encoding="utf-8") as f:
+    new_cores = json.load(f)
+
+if not isinstance(cfg, dict):
+    raise ValueError("config.json root must be a JSON object")
+
+cores = cfg.get("Cores")
+if not isinstance(cores, list):
+    cores = []
+existing_types = {str(c.get("Type", "")).strip().lower() for c in cores if isinstance(c, dict)}
+for c in new_cores:
+    t = str(c.get("Type", "")).strip().lower()
+    if t and t not in existing_types:
+        cores.append(c)
+        existing_types.add(t)
+cfg["Cores"] = cores
+
+nodes = cfg.get("Nodes")
+if not isinstance(nodes, list):
+    nodes = []
+nodes.extend(new_nodes)
+cfg["Nodes"] = nodes
+
+with open(out_path, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, indent=4, ensure_ascii=False)
+    f.write("\n")
+PY
+        merge_rc=$?
+    elif command -v jq >/dev/null 2>&1; then
+        jq --slurpfile new_nodes "$tmp_nodes" --slurpfile new_cores "$tmp_cores" '
+            .Cores = ((.Cores // []) as $existing |
+                $existing + [
+                    ($new_cores[0][]) | select((.Type | ascii_downcase) as $t | ($existing | map(.Type | ascii_downcase) | index($t)) | not)
+                ]) |
+            .Nodes = ((.Nodes // []) + $new_nodes[0])
+        ' "$cfg_file" > "$tmp_out"
+        merge_rc=$?
+    else
+        # Pure POSIX awk fallback (JSON-string-aware bracket matcher)
+        local missing_cores_items=""
+        local existing_cfg_lower
+        existing_cfg_lower=$(tr '[:upper:]' '[:lower:]' < "$cfg_file")
+        local need_x=false need_s=false need_h=false
+        if [[ "$core_xray" == "true" ]] && ! echo "$existing_cfg_lower" | grep -Eq '"type"[[:space:]]*:[[:space:]]*"xray"'; then
+            need_x=true
+        fi
+        if [[ "$core_sing" == "true" ]] && ! echo "$existing_cfg_lower" | grep -Eq '"type"[[:space:]]*:[[:space:]]*"sing"'; then
+            need_s=true
+        fi
+        if [[ "$core_hysteria2" == "true" ]] && ! echo "$existing_cfg_lower" | grep -Eq '"type"[[:space:]]*:[[:space:]]*"hysteria2"'; then
+            need_h=true
+        fi
+        if [[ "$need_x" == "true" || "$need_s" == "true" || "$need_h" == "true" ]]; then
+            missing_cores_items=$(build_cores_json_array "$need_x" "$need_s" "$need_h")
+            missing_cores_items="${missing_cores_items#\[}"
+            missing_cores_items="${missing_cores_items%\]}"
+        fi
+
+        local tmp_mc tmp_mn
+        tmp_mc=$(mktemp)
+        tmp_mn=$(mktemp)
+        printf '%s' "$missing_cores_items" > "$tmp_mc"
+        printf '%s' "$formatted_nodes_config" > "$tmp_mn"
+
+        awk -v cores_f="$tmp_mc" -v nodes_f="$tmp_mn" '
+            function read_all(path,    line, s) {
+                s = ""
+                while ((getline line < path) > 0) {
+                    s = (s == "" ? line : s "\n" line)
+                }
+                close(path)
+                return s
+            }
+            function find_array(str, key, res,    n, i, ch, in_str, esc, bd, kd, s_start, tok, j, open_p, close_p, k, nonws) {
+                n = length(str)
+                in_str = 0; esc = 0; bd = 0; kd = 0
+                res["found"] = 0
+                for (i = 1; i <= n; i++) {
+                    ch = substr(str, i, 1)
+                    if (in_str) {
+                        if (esc) { esc = 0 }
+                        else if (ch == "\\") { esc = 1 }
+                        else if (ch == "\"") {
+                            in_str = 0
+                            if (bd == 1 && kd == 0) {
+                                tok = substr(str, s_start + 1, i - s_start - 1)
+                                if (tok == key) {
+                                    j = i + 1
+                                    while (j <= n && substr(str, j, 1) ~ /[ \t\r\n]/) j++
+                                    if (substr(str, j, 1) == ":") {
+                                        j++
+                                        while (j <= n && substr(str, j, 1) ~ /[ \t\r\n]/) j++
+                                        if (substr(str, j, 1) == "[") {
+                                            open_p = j
+                                            kd = 1; in_str = 0; esc = 0
+                                            for (k = open_p + 1; k <= n; k++) {
+                                                ch = substr(str, k, 1)
+                                                if (in_str) {
+                                                    if (esc) esc = 0
+                                                    else if (ch == "\\") esc = 1
+                                                    else if (ch == "\"") in_str = 0
+                                                } else {
+                                                    if (ch == "\"") in_str = 1
+                                                    else if (ch == "[") kd++
+                                                    else if (ch == "]") {
+                                                        kd--
+                                                        if (kd == 0) { close_p = k; break }
+                                                    }
+                                                }
+                                            }
+                                            if (close_p > open_p) {
+                                                nonws = substr(str, open_p + 1, close_p - open_p - 1)
+                                                gsub(/[ \t\r\n]/, "", nonws)
+                                                res["found"] = 1
+                                                res["close"] = close_p
+                                                res["empty"] = (nonws == "" ? 1 : 0)
+                                                return
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        if (ch == "\"") { in_str = 1; s_start = i }
+                        else if (ch == "{") bd++
+                        else if (ch == "}") bd--
+                        else if (ch == "[") kd++
+                        else if (ch == "]") kd--
+                    }
+                }
+            }
+            { content = (NR == 1 ? $0 : content "\n" $0) }
+            END {
+                add_c = read_all(cores_f)
+                add_n = read_all(nodes_f)
+                find_array(content, "Nodes", nr)
+                if (!nr["found"]) exit 2
+                find_array(content, "Cores", cr)
+
+                # Insert from back to front so offsets stay valid
+                if (add_c != "" && cr["found"] && cr["close"] > nr["close"]) {
+                    ins = (cr["empty"] ? "\n" add_c "\n" : ",\n" add_c "\n")
+                    content = substr(content, 1, cr["close"] - 1) ins substr(content, cr["close"])
+                    ins = (nr["empty"] ? "\n" add_n "\n" : ",\n" add_n "\n")
+                    content = substr(content, 1, nr["close"] - 1) ins substr(content, nr["close"])
+                } else {
+                    ins = (nr["empty"] ? "\n" add_n "\n" : ",\n" add_n "\n")
+                    content = substr(content, 1, nr["close"] - 1) ins substr(content, nr["close"])
+                    if (add_c != "" && cr["found"]) {
+                        ins = (cr["empty"] ? "\n" add_c "\n" : ",\n" add_c "\n")
+                        content = substr(content, 1, cr["close"] - 1) ins substr(content, cr["close"])
+                    }
+                }
+                print content
+            }
+        ' "$cfg_file" > "$tmp_out"
+        merge_rc=$?
+        rm -f "$tmp_mc" "$tmp_mn"
+    fi
+
+    rm -f "$tmp_nodes" "$tmp_cores"
+
+    if [[ $merge_rc -ne 0 || ! -s "$tmp_out" ]]; then
+        rm -f "$tmp_out"
+        echo -e "${red}合并配置文件失败，已保留原 /etc/V2bX/config.json 未做修改${plain}"
+        return 1
+    fi
+
+    cp -f "$cfg_file" "${cfg_file}.bak"
+    mv -f "$tmp_out" "$cfg_file"
+
+    # 仅补充缺失的内核配套文件，绝不覆盖用户已有自定义路由/出站配置
+    [[ "$core_xray" == "true" ]] && write_xray_support_files false
+    [[ "$core_sing" == "true" ]] && write_sing_support_files false
+    [[ "$core_hysteria2" == "true" ]] && write_hy2_support_files false
+    return 0
+}
+
+add_node() {
+    local cli_mode=false
+    [[ $# -gt 0 ]] && cli_mode=true
+
+    echo -e "${yellow}V2bX 新增节点向导 (保留已有节点)${plain}"
+
+    if [[ ! -s /etc/V2bX/config.json ]]; then
+        echo -e "${yellow}未检测到现有配置文件 /etc/V2bX/config.json${plain}"
+        confirm "是否改为运行「生成 V2bX 配置文件」来创建新配置" "y"
+        if [[ $? == 0 ]]; then
+            generate_config_file
+            return $?
+        fi
+        if [[ "$cli_mode" == "false" ]]; then
+            before_show_menu
+        fi
+        return 1
+    fi
+
+    nodes_config=()
+    ADDED_NODES_SUMMARY=()
+    core_xray=false
+    core_sing=false
+    core_hysteria2=false
+    load_saved_api_info
+
+    if [[ ${#EXISTING_NODES_SUMMARY[@]} -gt 0 ]]; then
+        echo -e "${green}当前已有节点列表 (共 ${#EXISTING_NODES_SUMMARY[@]} 个)：${plain}"
+        local idx
+        for idx in "${!EXISTING_NODES_SUMMARY[@]}"; do
+            echo -e "  $((idx + 1)). ${EXISTING_NODES_SUMMARY[$idx]}"
+        done
+        echo ""
+    else
+        echo -e "${yellow}当前 /etc/V2bX/config.json 中暂无节点记录，将直接追加新节点${plain}"
+    fi
+
+    if ! prompt_api_credentials true; then
+        if [[ "$cli_mode" == "false" ]]; then
+            before_show_menu
+        fi
+        return 1
+    fi
+
+    while true; do
+        add_node_config
+
+        echo ""
+        read -rp "是否继续新增其他节点？(y继续 / c切换面板后继续 / n完成并保存，默认n): " continue_adding_node
+        continue_adding_node=$(trim_whitespace "$continue_adding_node")
+        if [[ "$continue_adding_node" == "y" || "$continue_adding_node" == "Y" ]]; then
+            echo -e "${green}继续使用当前面板配置：${ApiHost}${plain}"
+        elif [[ "$continue_adding_node" == "c" || "$continue_adding_node" == "C" ]]; then
+            if ! prompt_api_credentials true; then
+                echo -e "${yellow}已取消切换面板，将保存已配置的节点${plain}"
+                break
+            fi
+        else
+            break
+        fi
+    done
+
+    if [[ ${#nodes_config[@]} -eq 0 ]]; then
+        echo -e "${yellow}未添加任何新节点${plain}"
+        if [[ "$cli_mode" == "false" ]]; then
+            before_show_menu
+        fi
+        return 0
+    fi
+
+    if ! merge_nodes_into_config; then
+        if [[ "$cli_mode" == "false" ]]; then
+            before_show_menu
+        fi
+        return 1
+    fi
+
+    echo -e "${green}成功新增 ${#ADDED_NODES_SUMMARY[@]} 个节点 (旧配置已备份至 /etc/V2bX/config.json.bak)：${plain}"
+    local item
+    for item in "${ADDED_NODES_SUMMARY[@]}"; do
+        echo -e "  + ${item}"
+    done
+
+    check_status
+    if [[ $? != 2 ]]; then
+        echo -e "${green}正在重新启动 V2bX 使新节点生效...${plain}"
+        restart 0
+    else
+        echo -e "${yellow}检测到 V2bX 尚未安装，配置已保存至 /etc/V2bX/config.json${plain}"
+    fi
+
+    if [[ "$cli_mode" == "false" ]]; then
+        before_show_menu
+    fi
+}
+
+generate_config_file() {
+    echo -e "${yellow}V2bX 配置文件生成向导 (将重新生成并覆盖 config.json)${plain}"
+    echo -e "${red}请阅读以下注意事项：${plain}"
+    echo -e "${red}1. 目前该功能正处测试阶段${plain}"
+    echo -e "${red}2. 生成的配置文件会保存到 /etc/V2bX/config.json${plain}"
+    echo -e "${red}3. 原来的配置文件会保存到 /etc/V2bX/config.json.bak${plain}"
+    echo -e "${red}4. 如需保留旧节点仅新增节点，请使用菜单 18 或执行 V2bX add${plain}"
+    echo -e "${red}5. 使用此功能生成的配置文件会自带审计${plain}"
+    echo -e "${green}已自动确认继续...${plain}"
+
+    nodes_config=()
+    ADDED_NODES_SUMMARY=()
+    first_node=true
+    core_xray=false
+    core_sing=false
+    core_hysteria2=false
+    fixed_api_info=false
+    check_api=false
+    load_saved_api_info
+    # 重新生成配置时不按旧节点 NodeID 报重复警告
+    EXISTING_NODE_IDS=()
+
+    while true; do
+        if [ "$first_node" = true ]; then
+            if ! prompt_api_credentials true; then
+                exit 0
+            fi
+            fixed_api_info=true
+            first_node=false
+            add_node_config
+        else
+            read -rp "是否继续添加节点配置？(回车继续，输入c切换面板，输入n或no退出): " continue_adding_node
+            continue_adding_node=$(trim_whitespace "$continue_adding_node")
+            if [[ "$continue_adding_node" =~ ^[Nn][Oo]? ]]; then
+                break
+            elif [[ "$continue_adding_node" == "c" || "$continue_adding_node" == "C" ]]; then
+                if ! prompt_api_credentials true; then
+                    break
+                fi
+            else
+                echo -e "${green}复用已有机场网址与密钥配置：${ApiHost}${plain}"
+            fi
+            add_node_config
+        fi
+    done
+
+    local cores_config
+    cores_config=$(build_cores_json_array "$core_xray" "$core_sing" "$core_hysteria2")
+
+    # 切换到配置文件目录
+    mkdir -p /etc/V2bX
+    cd /etc/V2bX
+
+    # 备份旧的配置文件
+    [[ -f config.json ]] && cp -f config.json config.json.bak
+    nodes_config_str="${nodes_config[*]}"
+    formatted_nodes_config="${nodes_config_str%,}"
+
+    # 创建 config.json 文件
+    cat <<EOF > /etc/V2bX/config.json
+{
+    "Log": {
+        "Level": "error",
+        "Output": ""
+    },
+    "Cores": $cores_config,
+    "Nodes": [$formatted_nodes_config]
+}
+EOF
+
+    write_xray_support_files true
+    write_sing_support_files true
+    write_hy2_support_files true
+
     echo -e "${green}V2bX 配置文件生成完成，正在重新启动 V2bX 服务${plain}"
     restart 0
     before_show_menu
@@ -1609,6 +2550,7 @@ show_usage() {
     echo "V2bX log          - 查看 V2bX 日志"
     echo "V2bX x25519       - 生成 x25519 密钥"
     echo "V2bX generate     - 生成 V2bX 配置文件"
+    echo "V2bX add          - 新增节点 (保留已有节点，复用地址/密钥/证书)"
     echo "V2bX cert         - 申请/续签 HTTP 证书 (自动暂停并恢复80端口服务)"
     echo "V2bX update       - 更新 V2bX"
     echo "V2bX update x.x.x - 安装 V2bX 指定版本"
@@ -1641,14 +2583,15 @@ show_menu() {
   ${green}12.${plain} 查看 V2bX 版本
   ${green}13.${plain} 生成 X25519 密钥
   ${green}14.${plain} 升级 V2bX 维护脚本
-  ${green}15.${plain} 生成 V2bX 配置文件
+  ${green}15.${plain} 生成 V2bX 配置文件 (覆盖重生成)
   ${green}16.${plain} 放行 VPS 的所有网络端口
   ${green}17.${plain} 申请/续签证书 (自动暂停并恢复80端口服务)
-  ${green}18.${plain} 退出脚本
+  ${green}18.${plain} 新增节点 (保留已有节点，复用地址/密钥/证书)
+  ${green}19.${plain} 退出脚本
  "
  #后续更新可加入上方字符串中
     show_status
-    echo && read -rp "请输入选择 [0-18]: " num
+    echo && read -rp "请输入选择 [0-19]: " num
 
     case "${num}" in
         0) config ;;
@@ -1669,8 +2612,9 @@ show_menu() {
         15) generate_config_file ;;
         16) open_ports ;;
         17) check_install && apply_cert ;;
-        18) exit ;;
-        *) echo -e "${red}请输入正确的数字 [0-18]${plain}" ;;
+        18) add_node ;;
+        19) exit ;;
+        *) echo -e "${red}请输入正确的数字 [0-19]${plain}" ;;
     esac
 }
 
@@ -1687,6 +2631,7 @@ if [[ $# > 0 ]]; then
         "update") check_install 0 && update 0 $2 ;;
         "config") config $* ;;
         "generate") generate_config_file ;;
+        "add"|"add_node"|"addnode") add_node 0 ;;
         "cert") check_install 0 && apply_cert 0 ;;
         "install") check_uninstall 0 && install 0 ;;
         "uninstall") check_install 0 && uninstall 0 ;;
