@@ -147,6 +147,35 @@ EOF
     fi
 }
 
+get_safe_nofile() {
+    local target=524288
+    local nr_open pid1_hard
+
+    if [[ -r /proc/sys/fs/nr_open ]]; then
+        nr_open=$(cat /proc/sys/fs/nr_open 2>/dev/null)
+        if [[ "$nr_open" =~ ^[0-9]+$ && "$nr_open" -gt 0 && "$nr_open" -lt "$target" ]]; then
+            target="$nr_open"
+        fi
+    fi
+
+    if [[ -r /proc/1/limits ]]; then
+        pid1_hard=$(awk '/^Max open files/{print $(NF-1)}' /proc/1/limits 2>/dev/null)
+        if [[ "$pid1_hard" =~ ^[0-9]+$ && "$pid1_hard" -gt 0 && "$pid1_hard" -lt "$target" ]]; then
+            target="$pid1_hard"
+        fi
+    fi
+
+    echo "$target"
+}
+
+pid1_limit_is_unlimited() {
+    local name="$1"
+    [[ -r /proc/1/limits ]] || return 0
+    local hard
+    hard=$(awk -v k="$name" 'index($0, k) == 1 {print $(NF-1); exit}' /proc/1/limits 2>/dev/null)
+    [[ -z "$hard" || "$hard" == "unlimited" ]]
+}
+
 # 0: running, 1: not running, 2: not installed
 check_status() {
     if [[ ! -f /usr/local/V2bX/V2bX ]]; then
@@ -229,6 +258,13 @@ EOF
         rc-update add V2bX default
         echo -e "${green}V2bX ${last_version}${plain} 安装完成，已设置开机自启"
     else
+        local safe_nofile limit_lines=""
+        safe_nofile=$(get_safe_nofile)
+        pid1_limit_is_unlimited "Max address space" && limit_lines+="LimitAS=infinity"$'\n'
+        pid1_limit_is_unlimited "Max resident set" && limit_lines+="LimitRSS=infinity"$'\n'
+        pid1_limit_is_unlimited "Max core file size" && limit_lines+="LimitCORE=infinity"$'\n'
+        limit_lines+="LimitNOFILE=${safe_nofile}"
+
         rm /etc/systemd/system/V2bX.service -f
         cat <<EOF > /etc/systemd/system/V2bX.service
 [Unit]
@@ -240,10 +276,7 @@ Wants=network.target
 User=root
 Group=root
 Type=simple
-LimitAS=infinity
-LimitRSS=infinity
-LimitCORE=infinity
-LimitNOFILE=999999
+${limit_lines}
 WorkingDirectory=/usr/local/V2bX/
 ExecStart=/usr/local/V2bX/V2bX server
 Restart=always
@@ -255,29 +288,7 @@ EOF
         systemctl daemon-reload
         systemctl stop V2bX >/dev/null 2>&1 || true
         systemctl enable V2bX
-        echo -e "${green}V2bX ${last_version}${plain} 安装完成，已设置开机自启"
-    fi
-
-    if [[ ! -f /etc/V2bX/config.json ]]; then
-        cp config.json /etc/V2bX/
-        echo -e ""
-        echo -e "全新安装，请先参看教程：https://v2bx.v-50.me/，配置必要的内容"
-        first_install=true
-    else
-        if [[ x"${release}" == x"alpine" ]]; then
-            service V2bX start
-        else
-            systemctl start V2bX
-        fi
-        sleep 2
-        check_status
-        echo -e ""
-        if [[ $? == 0 ]]; then
-            echo -e "${green}V2bX 重启成功${plain}"
-        else
-            echo -e "${red}V2bX 可能启动失败，请稍后使用 V2bX log 查看日志信息，若无法启动，则可能更改了配置格式，请前往 wiki 查看：https://github.com/V2bX-project/V2bX/wiki${plain}"
-        fi
-        first_install=false
+        echo -e "${green}V2bX ${last_version}${plain} 安装完成，已设置开机自启 (LimitNOFILE=${safe_nofile})"
     fi
 
     if [[ ! -f /etc/V2bX/dns.json ]]; then
@@ -297,6 +308,16 @@ EOF
     rm -f /usr/bin/v2bx
     ln -sf /usr/bin/V2bX /usr/bin/v2bx
     chmod +x /usr/bin/v2bx
+
+    if [[ ! -f /etc/V2bX/config.json ]]; then
+        cp config.json /etc/V2bX/
+        echo -e ""
+        echo -e "全新安装，请先参看教程：https://v2bx.v-50.me/，配置必要的内容"
+        first_install=true
+    else
+        /usr/bin/V2bX restart
+        first_install=false
+    fi
     cd $cur_dir
     rm -f install.sh
     echo -e ""
@@ -312,6 +333,7 @@ EOF
     echo "V2bX log          - 查看 V2bX 日志"
     echo "V2bX x25519       - 生成 x25519 密钥"
     echo "V2bX generate     - 生成 V2bX 配置文件"
+    echo "V2bX cert         - 申请/续签 HTTP 证书 (自动暂停并恢复80端口服务)"
     echo "V2bX update       - 更新 V2bX"
     echo "V2bX update x.x.x - 更新 V2bX 指定版本"
     echo "V2bX install      - 安装 V2bX"

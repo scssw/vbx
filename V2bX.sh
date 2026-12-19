@@ -178,17 +178,487 @@ uninstall() {
     fi
 }
 
+PORT80_CANDIDATE_SERVICES=("sniproxy" "nginx" "caddy" "apache2" "httpd" "haproxy" "traefik" "lighttpd" "openresty" "tengine")
+STOPPED_PORT80_SERVICES=()
+PORT80_RESTORED=false
+
+get_acme_cert_entries() {
+    local cfg="/etc/V2bX/config.json"
+    [[ -s "$cfg" ]] || return 0
+
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$cfg" <<'PY' 2>/dev/null
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        data = json.load(f)
+except Exception:
+    sys.exit(0)
+for node in data.get("Nodes") or []:
+    cc = node.get("CertConfig") or {}
+    mode = str(cc.get("CertMode", "")).lower()
+    if mode in ("http", "dns"):
+        domain = str(cc.get("CertDomain", "")).strip()
+        cert_file = str(cc.get("CertFile", "")).strip()
+        key_file = str(cc.get("KeyFile", "")).strip()
+        if cert_file and key_file:
+            print(f"{mode}|{domain}|{cert_file}|{key_file}")
+PY
+        return 0
+    fi
+
+    awk '
+        /"CertConfig"[[:space:]]*:/ { in_cc=1; mode=""; domain=""; cert=""; key="" }
+        in_cc && /"CertMode"[[:space:]]*:/ {
+            if (match($0, /"CertMode"[[:space:]]*:[[:space:]]*"([^"]*)"/, m)) mode=tolower(m[1])
+        }
+        in_cc && /"CertDomain"[[:space:]]*:/ {
+            if (match($0, /"CertDomain"[[:space:]]*:[[:space:]]*"([^"]*)"/, m)) domain=m[1]
+        }
+        in_cc && /"CertFile"[[:space:]]*:/ {
+            if (match($0, /"CertFile"[[:space:]]*:[[:space:]]*"([^"]*)"/, m)) cert=m[1]
+        }
+        in_cc && /"KeyFile"[[:space:]]*:/ {
+            if (match($0, /"KeyFile"[[:space:]]*:[[:space:]]*"([^"]*)"/, m)) key=m[1]
+        }
+        in_cc && /}/ {
+            if ((mode == "http" || mode == "dns") && cert != "" && key != "") {
+                print mode "|" domain "|" cert "|" key
+            }
+            in_cc=0
+        }
+    ' "$cfg" 2>/dev/null
+}
+
+get_http_cert_entries() {
+    get_acme_cert_entries | awk -F'|' '$1 == "http" {print $2 "|" $3 "|" $4}'
+}
+
+cert_matches_domain() {
+    local domain="$1"
+    local cert_file="$2"
+    [[ -z "$domain" || "$domain" == "example.com" ]] && return 0
+    command -v openssl >/dev/null 2>&1 || return 0
+    local escaped_domain="${domain//./\\.}"
+    openssl x509 -noout -text -in "$cert_file" 2>/dev/null | grep -Eqi "(DNS:${escaped_domain}|CN[[:space:]]*=[[:space:]]*${escaped_domain})([^a-zA-Z0-9.-]|$)"
+}
+
+cert_entry_ready() {
+    local domain="$1"
+    local cert_file="$2"
+    local key_file="$3"
+
+    [[ -s "$cert_file" && -s "$key_file" ]] || return 1
+
+    if command -v openssl >/dev/null 2>&1; then
+        # 证书有效期不足 30 天则视为需要续签
+        openssl x509 -checkend 2592000 -noout -in "$cert_file" >/dev/null 2>&1 || return 1
+        cert_matches_domain "$domain" "$cert_file" || return 1
+    fi
+    return 0
+}
+
+cleanup_mismatched_http_certs() {
+    local entries
+    entries=$(get_acme_cert_entries)
+    [[ -n "$entries" ]] || return 0
+
+    local mode domain cert_file key_file
+    while IFS='|' read -r mode domain cert_file key_file; do
+        [[ -z "$cert_file" || ! -s "$cert_file" ]] && continue
+        if ! cert_matches_domain "$domain" "$cert_file"; then
+            echo -e "${yellow}检测到旧证书 ${cert_file} 与目标域名 ${domain} 不匹配，已备份并清理以便重新申请${plain}"
+            mv -f "$cert_file" "${cert_file}.bak" 2>/dev/null || rm -f "$cert_file"
+            [[ -e "$key_file" ]] && { mv -f "$key_file" "${key_file}.bak" 2>/dev/null || rm -f "$key_file"; }
+        fi
+    done <<< "$entries"
+}
+
+need_http_cert_acquire() {
+    local entries
+    entries=$(get_http_cert_entries)
+    [[ -n "$entries" ]] || return 1
+
+    local line domain cert_file key_file
+    while IFS='|' read -r domain cert_file key_file; do
+        [[ -z "$cert_file" ]] && continue
+        if ! cert_entry_ready "$domain" "$cert_file" "$key_file"; then
+            return 0
+        fi
+    done <<< "$entries"
+    return 1
+}
+
+is_port80_in_use() {
+    if command -v ss >/dev/null 2>&1; then
+        ss -H -tln 'sport = :80' 2>/dev/null | grep -q .
+        return $?
+    elif command -v netstat >/dev/null 2>&1; then
+        netstat -tln 2>/dev/null | awk '$4 ~ /:80$/ {found=1} END {exit !found}'
+        return $?
+    elif command -v lsof >/dev/null 2>&1; then
+        lsof -nP -iTCP:80 -sTCP:LISTEN >/dev/null 2>&1
+        return $?
+    fi
+    return 1
+}
+
+get_port80_pids() {
+    if command -v ss >/dev/null 2>&1; then
+        ss -H -tlnp 'sport = :80' 2>/dev/null | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u
+    elif command -v lsof >/dev/null 2>&1; then
+        lsof -t -nP -iTCP:80 -sTCP:LISTEN 2>/dev/null | sort -u
+    elif command -v netstat >/dev/null 2>&1; then
+        netstat -tlnp 2>/dev/null | awk '$4 ~ /:80$/ {split($7,a,"/"); if(a[1] ~ /^[0-9]+$/) print a[1]}' | sort -u
+    fi
+}
+
+service_is_active() {
+    local svc="$1"
+    if [[ x"${release}" == x"alpine" ]]; then
+        if command -v rc-service >/dev/null 2>&1; then
+            rc-service "$svc" status >/dev/null 2>&1
+        else
+            service "$svc" status >/dev/null 2>&1
+        fi
+    else
+        systemctl is-active --quiet "$svc" 2>/dev/null
+    fi
+}
+
+service_stop_unit() {
+    local svc="$1"
+    if [[ x"${release}" == x"alpine" ]]; then
+        if command -v rc-service >/dev/null 2>&1; then
+            rc-service "$svc" stop >/dev/null 2>&1
+        else
+            service "$svc" stop >/dev/null 2>&1
+        fi
+    else
+        systemctl stop "$svc" >/dev/null 2>&1
+    fi
+}
+
+service_start_unit() {
+    local svc="$1"
+    if [[ x"${release}" == x"alpine" ]]; then
+        if command -v rc-service >/dev/null 2>&1; then
+            rc-service "$svc" start >/dev/null 2>&1
+        else
+            service "$svc" start >/dev/null 2>&1
+        fi
+    else
+        systemctl start "$svc" >/dev/null 2>&1
+    fi
+}
+
+array_contains() {
+    local needle="$1"
+    shift
+    local item
+    for item in "$@"; do
+        [[ "$item" == "$needle" ]] && return 0
+    done
+    return 1
+}
+
+restore_port80_services() {
+    [[ "$PORT80_RESTORED" == "true" ]] && return 0
+    [[ ${#STOPPED_PORT80_SERVICES[@]} -eq 0 ]] && return 0
+    PORT80_RESTORED=true
+
+    local svc
+    for svc in "${STOPPED_PORT80_SERVICES[@]}"; do
+        echo -e "${yellow}正在自动恢复服务: ${svc}...${plain}"
+        service_start_unit "$svc"
+        sleep 1
+        if service_is_active "$svc"; then
+            echo -e "${green}已恢复服务: ${svc}${plain}"
+        else
+            echo -e "${red}恢复服务 ${svc} 失败，请手动检查服务状态${plain}"
+        fi
+    done
+    STOPPED_PORT80_SERVICES=()
+    trap - EXIT INT TERM
+}
+
+pause_port80_services() {
+    STOPPED_PORT80_SERVICES=()
+    PORT80_RESTORED=false
+
+    if ! is_port80_in_use; then
+        echo -e "${green}80 端口空闲，开始申请证书...${plain}"
+        return 0
+    fi
+
+    # 优先识别实际占用 80 端口的 systemd 服务
+    if [[ x"${release}" != x"alpine" ]] && command -v systemctl >/dev/null 2>&1; then
+        local pid unit comm
+        for pid in $(get_port80_pids); do
+            comm=$(cat "/proc/${pid}/comm" 2>/dev/null)
+            [[ "$comm" == "V2bX" ]] && continue
+            unit=$(systemctl status "$pid" 2>/dev/null | awk 'NR==1 {for(i=1;i<=NF;i++) if($i ~ /\.service$/){print $i; exit}}')
+            if [[ -z "$unit" && -r "/proc/${pid}/cgroup" ]]; then
+                unit=$(grep -oE '[^/]+\.service$' "/proc/${pid}/cgroup" | head -n 1)
+            fi
+            unit="${unit%.service}"
+            if [[ -n "$unit" && "$unit" != "V2bX" ]] && ! array_contains "$unit" "${STOPPED_PORT80_SERVICES[@]}"; then
+                if service_is_active "$unit"; then
+                    echo -e "${yellow}检测到 80 端口被 ${unit} 占用，正在临时暂停以申请证书...${plain}"
+                    service_stop_unit "$unit"
+                    STOPPED_PORT80_SERVICES+=("$unit")
+                fi
+            fi
+        done
+    fi
+
+    # 兜底检查常见 80 端口服务（sniproxy / nginx / caddy 等）
+    sleep 1
+    if is_port80_in_use; then
+        local svc
+        for svc in "${PORT80_CANDIDATE_SERVICES[@]}"; do
+            if ! array_contains "$svc" "${STOPPED_PORT80_SERVICES[@]}" && service_is_active "$svc"; then
+                echo -e "${yellow}检测到 ${svc} 正在运行，正在临时暂停以释放 80 端口...${plain}"
+                service_stop_unit "$svc"
+                STOPPED_PORT80_SERVICES+=("$svc")
+                sleep 1
+                if ! is_port80_in_use; then
+                    break
+                fi
+            fi
+        done
+    fi
+
+    if [[ ${#STOPPED_PORT80_SERVICES[@]} -gt 0 ]]; then
+        trap restore_port80_services EXIT INT TERM
+    fi
+
+    local i
+    for i in 1 2 3 4 5; do
+        is_port80_in_use || break
+        sleep 1
+    done
+
+    if is_port80_in_use; then
+        echo -e "${red}警告：80 端口仍被以下进程占用，证书申请可能失败：${plain}"
+        if command -v ss >/dev/null 2>&1; then
+            ss -tlnp 'sport = :80' 2>/dev/null
+        elif command -v lsof >/dev/null 2>&1; then
+            lsof -nP -iTCP:80 -sTCP:LISTEN 2>/dev/null
+        fi
+    else
+        echo -e "${green}80 端口已释放，开始申请证书...${plain}"
+    fi
+}
+
+wait_for_http_certs() {
+    local since_time="$1"
+    local max_wait=45
+    local i logs
+
+    echo -e "${yellow}正在等待 V2bX 完成 HTTP 证书申请（最多 ${max_wait} 秒）...${plain}"
+    for ((i=1; i<=max_wait; i++)); do
+        if ! need_http_cert_acquire; then
+            # 等待 V2bX 释放临时 80 端口监听
+            local w
+            for w in 1 2 3; do
+                is_port80_in_use || break
+                sleep 1
+            done
+            echo -e "${green}V2bX 证书申请成功！${plain}"
+            return 0
+        fi
+
+        if [[ x"${release}" != x"alpine" && $i -ge 3 ]] && command -v journalctl >/dev/null 2>&1; then
+            logs=$(journalctl -u V2bX --since "$since_time" --no-pager 2>/dev/null)
+            if echo "$logs" | grep -Eqi "rateLimited|acme: error: 429"; then
+                echo -e "${red}证书申请触发 Let's Encrypt 频次限制，请稍后重试：${plain}"
+                echo "$logs" | grep -Ei "rateLimited|acme: error: 429" | tail -n 1
+                return 2
+            elif echo "$logs" | grep -qi "bind: address already in use"; then
+                echo -e "${red}证书申请失败：80 端口仍被占用${plain}"
+                echo "$logs" | grep -i "bind: address already in use" | tail -n 1
+                return 1
+            elif echo "$logs" | grep -qi "Run nodes failed"; then
+                echo -e "${red}V2bX 申请证书或启动节点失败：${plain}"
+                echo "$logs" | grep -i "Run nodes failed" | tail -n 1
+                return 1
+            fi
+        fi
+        sleep 1
+    done
+
+    echo -e "${yellow}等待证书生成超时（${max_wait}秒），将先恢复被暂停的服务，请使用 V2bX log 查看详细日志${plain}"
+    return 1
+}
+
+get_safe_nofile() {
+    local target=524288
+    local nr_open pid1_hard
+
+    if [[ -r /proc/sys/fs/nr_open ]]; then
+        nr_open=$(cat /proc/sys/fs/nr_open 2>/dev/null)
+        if [[ "$nr_open" =~ ^[0-9]+$ && "$nr_open" -gt 0 && "$nr_open" -lt "$target" ]]; then
+            target="$nr_open"
+        fi
+    fi
+
+    if [[ -r /proc/1/limits ]]; then
+        pid1_hard=$(awk '/^Max open files/{print $(NF-1)}' /proc/1/limits 2>/dev/null)
+        if [[ "$pid1_hard" =~ ^[0-9]+$ && "$pid1_hard" -gt 0 && "$pid1_hard" -lt "$target" ]]; then
+            target="$pid1_hard"
+        fi
+    fi
+
+    echo "$target"
+}
+
+pid1_limit_is_unlimited() {
+    local name="$1"
+    [[ -r /proc/1/limits ]] || return 0
+    local hard
+    hard=$(awk -v k="$name" 'index($0, k) == 1 {print $(NF-1); exit}' /proc/1/limits 2>/dev/null)
+    [[ -z "$hard" || "$hard" == "unlimited" ]]
+}
+
+ensure_v2bx_service_limits() {
+    [[ x"${release}" == x"alpine" ]] && return 0
+    command -v systemctl >/dev/null 2>&1 || return 0
+
+    local unit_file="/etc/systemd/system/V2bX.service"
+    [[ -f "$unit_file" ]] || return 0
+
+    local safe_nofile need_reload=false
+    safe_nofile=$(get_safe_nofile)
+
+    local cur_nofile
+    cur_nofile=$(sed -n 's/^[[:space:]]*LimitNOFILE[[:space:]]*=[[:space:]]*//p' "$unit_file" | tail -n 1 | tr -d '[:space:]')
+    if [[ -n "$cur_nofile" ]]; then
+        local too_high=false
+        if [[ "$cur_nofile" == "infinity" ]]; then
+            too_high=true
+        else
+            local part
+            IFS=':' read -ra _parts <<< "$cur_nofile"
+            for part in "${_parts[@]}"; do
+                if [[ "$part" == "infinity" ]] || { [[ "$part" =~ ^[0-9]+$ ]] && [[ "$part" -gt "$safe_nofile" ]]; }; then
+                    too_high=true
+                    break
+                fi
+            done
+        fi
+        if [[ "$too_high" == "true" ]]; then
+            sed -i -E "s|^[[:space:]]*LimitNOFILE[[:space:]]*=.*|LimitNOFILE=${safe_nofile}|" "$unit_file"
+            echo -e "${yellow}检测到 V2bX.service 中 LimitNOFILE=${cur_nofile} 超出系统上限(${safe_nofile})，已自动调整为 LimitNOFILE=${safe_nofile}${plain}"
+            need_reload=true
+        fi
+    fi
+
+    if grep -Eq '^[[:space:]]*LimitAS[[:space:]]*=[[:space:]]*infinity' "$unit_file" && ! pid1_limit_is_unlimited "Max address space"; then
+        sed -i -E '/^[[:space:]]*LimitAS[[:space:]]*=[[:space:]]*infinity/d' "$unit_file"
+        need_reload=true
+    fi
+    if grep -Eq '^[[:space:]]*LimitRSS[[:space:]]*=[[:space:]]*infinity' "$unit_file" && ! pid1_limit_is_unlimited "Max resident set"; then
+        sed -i -E '/^[[:space:]]*LimitRSS[[:space:]]*=[[:space:]]*infinity/d' "$unit_file"
+        need_reload=true
+    fi
+    if grep -Eq '^[[:space:]]*LimitCORE[[:space:]]*=[[:space:]]*infinity' "$unit_file" && ! pid1_limit_is_unlimited "Max core file size"; then
+        sed -i -E '/^[[:space:]]*LimitCORE[[:space:]]*=[[:space:]]*infinity/d' "$unit_file"
+        need_reload=true
+    fi
+
+    if [[ "$need_reload" == "true" ]] || [[ "$(systemctl show V2bX -p NeedDaemonReload --value 2>/dev/null)" == "yes" ]]; then
+        systemctl daemon-reload
+        echo -e "${yellow}已自动执行 systemctl daemon-reload 使 V2bX.service 配置生效${plain}"
+    fi
+}
+
+run_v2bx_service_action() {
+    local action="$1"
+    local need_cert=false
+    local since_time=""
+
+    ensure_v2bx_service_limits
+    cleanup_mismatched_http_certs
+
+    if need_http_cert_acquire; then
+        need_cert=true
+        since_time=$(date '+%Y-%m-%d %H:%M:%S')
+        pause_port80_services
+    fi
+
+    if [[ x"${release}" == x"alpine" ]]; then
+        service V2bX "$action"
+    else
+        systemctl "$action" V2bX
+    fi
+
+    if [[ "$need_cert" == "true" ]]; then
+        wait_for_http_certs "$since_time"
+        local cert_rc=$?
+        if [[ $cert_rc == 2 ]]; then
+            echo -e "${yellow}已临时停止 V2bX 以避免继续触发 Let's Encrypt 频次限制，待限流解除后执行 V2bX cert 或 V2bX restart 即可${plain}"
+            service_stop_unit V2bX
+        fi
+        restore_port80_services
+    fi
+}
+
+apply_cert() {
+    if ! get_http_cert_entries | grep -q .; then
+        echo -e "${yellow}当前 /etc/V2bX/config.json 中未检测到 CertMode 为 http 的节点配置${plain}"
+        if [[ $# == 0 ]]; then
+            before_show_menu
+        fi
+        return 0
+    fi
+
+    if ! need_http_cert_acquire; then
+        echo -e "${green}检测到所有 HTTP 模式证书均已存在且有效期充足，无需重新申请${plain}"
+        if [[ $# == 0 ]]; then
+            before_show_menu
+        fi
+        return 0
+    fi
+
+    local since_time
+    ensure_v2bx_service_limits
+    since_time=$(date '+%Y-%m-%d %H:%M:%S')
+    cleanup_mismatched_http_certs
+    pause_port80_services
+    if [[ x"${release}" == x"alpine" ]]; then
+        service V2bX restart
+    else
+        systemctl restart V2bX
+    fi
+    wait_for_http_certs "$since_time"
+    local cert_rc=$?
+    if [[ $cert_rc == 2 ]]; then
+        echo -e "${yellow}已临时停止 V2bX 以避免继续触发 Let's Encrypt 频次限制，待限流解除后执行 V2bX cert 或 V2bX restart 即可${plain}"
+        service_stop_unit V2bX
+    fi
+    restore_port80_services
+
+    sleep 2
+    check_status
+    if [[ $? == 0 && $cert_rc == 0 ]]; then
+        echo -e "${green}证书申请完成，V2bX 运行正常${plain}"
+    else
+        echo -e "${red}证书申请未完成或 V2bX 未处于运行状态，请使用 V2bX log 查看详情${plain}"
+    fi
+
+    if [[ $# == 0 ]]; then
+        before_show_menu
+    fi
+}
+
 start() {
     check_status
     if [[ $? == 0 ]]; then
         echo ""
         echo -e "${green}V2bX已运行，无需再次启动，如需重启请选择重启${plain}"
     else
-        if [[ x"${release}" == x"alpine" ]]; then
-            service V2bX start
-        else
-            systemctl start V2bX
-        fi
+        run_v2bx_service_action start
         sleep 2
         check_status
         if [[ $? == 0 ]]; then
@@ -223,11 +693,7 @@ stop() {
 }
 
 restart() {
-    if [[ x"${release}" == x"alpine" ]]; then
-        service V2bX restart
-    else
-        systemctl restart V2bX
-    fi
+    run_v2bx_service_action restart
     sleep 2
     check_status
     if [[ $? == 0 ]]; then
@@ -426,9 +892,27 @@ show_V2bX_version() {
     fi
 }
 
+json_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    printf '%s' "$s"
+}
+
+trim_whitespace() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
+
 load_saved_api_info() {
     saved_ApiHost=""
     saved_ApiKey=""
+    saved_dns_provider="cloudflare"
+    saved_cf_token=""
+    saved_cf_email=""
+    saved_cf_api_key=""
     local current_config="/etc/V2bX/config.json"
 
     if [[ ! -s "${current_config}" ]]; then
@@ -437,6 +921,112 @@ load_saved_api_info() {
 
     saved_ApiHost=$(sed -n 's/.*"ApiHost":[[:space:]]*"\([^"]*\)".*/\1/p' "${current_config}" | head -n 1)
     saved_ApiKey=$(sed -n 's/.*"ApiKey":[[:space:]]*"\([^"]*\)".*/\1/p' "${current_config}" | head -n 1)
+
+    local p
+    p=$(sed -n 's/.*"Provider":[[:space:]]*"\([^"]*\)".*/\1/p' "${current_config}" | head -n 1)
+    [[ -n "$p" ]] && saved_dns_provider="$p"
+    saved_cf_token=$(sed -n 's/.*"CLOUDFLARE_DNS_API_TOKEN":[[:space:]]*"\([^"]*\)".*/\1/p' "${current_config}" | head -n 1)
+    [[ -z "$saved_cf_token" ]] && saved_cf_token=$(sed -n 's/.*"CF_DNS_API_TOKEN":[[:space:]]*"\([^"]*\)".*/\1/p' "${current_config}" | head -n 1)
+    saved_cf_email=$(sed -n 's/.*"CLOUDFLARE_EMAIL":[[:space:]]*"\([^"]*\)".*/\1/p' "${current_config}" | head -n 1)
+    saved_cf_api_key=$(sed -n 's/.*"CLOUDFLARE_API_KEY":[[:space:]]*"\([^"]*\)".*/\1/p' "${current_config}" | head -n 1)
+}
+
+configure_dns_cert_params() {
+    cert_provider="${saved_dns_provider:-cloudflare}"
+    cert_email="v2bx@github.com"
+    dns_env_block='                    "EnvName": "env1"'
+    dns_configured=false
+
+    read -rp "请输入DNS服务商 (直接回车默认 ${cert_provider}，如 cloudflare/alidns/dnspod): " input_provider
+    input_provider=$(trim_whitespace "$input_provider")
+    [[ -n "$input_provider" ]] && cert_provider="$input_provider"
+    saved_dns_provider="$cert_provider"
+
+    if [[ "${cert_provider,,}" == "cloudflare" ]]; then
+        cert_provider="cloudflare"
+        echo -e "${yellow}提示：直接粘贴 Cloudflare API Token 即可（兼容 CLOUDFLARE_DNS_API_TOKEN=xxx / CF_API_TOKEN=xxx，或「邮箱 GlobalKey」）${plain}"
+        local dns_api_input=""
+        if [[ -n "$saved_cf_token" ]]; then
+            read -rp "请输入 Cloudflare API Token (直接回车复用已有Token): " dns_api_input
+        elif [[ -n "$saved_cf_email" && -n "$saved_cf_api_key" ]]; then
+            read -rp "请输入 Cloudflare API Token 或「邮箱 GlobalKey」(直接回车复用已有配置): " dns_api_input
+        else
+            read -rp "请输入 Cloudflare API Token (或「邮箱 GlobalKey」): " dns_api_input
+        fi
+        dns_api_input=$(trim_whitespace "$dns_api_input")
+
+        if [[ -z "$dns_api_input" ]]; then
+            if [[ -n "$saved_cf_token" ]]; then
+                dns_env_block="                    \"CLOUDFLARE_DNS_API_TOKEN\": \"$(json_escape "$saved_cf_token")\""
+                dns_configured=true
+                echo -e "${green}已复用已有 Cloudflare API Token${plain}"
+            elif [[ -n "$saved_cf_email" && -n "$saved_cf_api_key" ]]; then
+                cert_email="$saved_cf_email"
+                dns_env_block="                    \"CLOUDFLARE_EMAIL\": \"$(json_escape "$saved_cf_email")\",\n                    \"CLOUDFLARE_API_KEY\": \"$(json_escape "$saved_cf_api_key")\""
+                dns_env_block=$(printf '%b' "$dns_env_block")
+                dns_configured=true
+                echo -e "${green}已复用已有 Cloudflare Email + API Key${plain}"
+            fi
+        elif [[ "$dns_api_input" =~ ^([Cc][Ll][Oo][Uu][Dd][Ff][Ll][Aa][Rr][Ee]_[Dd][Nn][Ss]_[Aa][Pp][Ii]_[Tt][Oo][Kk][Ee][Nn]|[Cc][Ff]_[Dd][Nn][Ss]_[Aa][Pp][Ii]_[Tt][Oo][Kk][Ee][Nn]|[Cc][Ff]_[Aa][Pp][Ii]_[Tt][Oo][Kk][Ee][Nn]|[Cc][Ff]_[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii]_[Tt][Oo][Kk][Ee][Nn]|[Tt][Oo][Kk][Ee][Nn])[[:space:]]*=[[:space:]]*(.+)$ ]]; then
+            local token_val
+            token_val=$(trim_whitespace "${BASH_REMATCH[2]}")
+            token_val="${token_val%\"}"
+            token_val="${token_val#\"}"
+            saved_cf_token="$token_val"
+            dns_env_block="                    \"CLOUDFLARE_DNS_API_TOKEN\": \"$(json_escape "$token_val")\""
+            dns_configured=true
+            echo -e "${green}已自动识别并写入 CLOUDFLARE_DNS_API_TOKEN${plain}"
+        elif [[ "$dns_api_input" =~ ^([^[:space:],|，]+@[^[:space:],|，]+)[[:space:],|，]+(.+)$ ]]; then
+            local cf_email cf_key
+            cf_email=$(trim_whitespace "${BASH_REMATCH[1]}")
+            cf_key=$(trim_whitespace "${BASH_REMATCH[2]}")
+            saved_cf_email="$cf_email"
+            saved_cf_api_key="$cf_key"
+            cert_email="$cf_email"
+            dns_env_block=$(printf '                    "CLOUDFLARE_EMAIL": "%s",\n                    "CLOUDFLARE_API_KEY": "%s"' "$(json_escape "$cf_email")" "$(json_escape "$cf_key")")
+            dns_configured=true
+            echo -e "${green}已自动拆分并写入 CLOUDFLARE_EMAIL 与 CLOUDFLARE_API_KEY${plain}"
+        elif [[ "$dns_api_input" == *"="* ]]; then
+            local pairs=() item k v
+            for item in $dns_api_input; do
+                if [[ "$item" == *"="* ]]; then
+                    k="${item%%=*}"
+                    v="${item#*=}"
+                    [[ "${k^^}" == "CF_API_TOKEN" || "${k^^}" == "CF_TOKEN" ]] && k="CLOUDFLARE_DNS_API_TOKEN"
+                    pairs+=("                    \"$(json_escape "$k")\": \"$(json_escape "$v")\"")
+                fi
+            done
+            if [[ ${#pairs[@]} -gt 0 ]]; then
+                dns_env_block=$(IFS=$'\n'; local joined=""; local idx; for idx in "${!pairs[@]}"; do [[ $idx -gt 0 ]] && joined+=","$'\n'; joined+="${pairs[$idx]}"; done; printf '%s' "$joined")
+                dns_configured=true
+                echo -e "${green}已写入 Cloudflare DNS 环境变量${plain}"
+            fi
+        else
+            saved_cf_token="$dns_api_input"
+            dns_env_block="                    \"CLOUDFLARE_DNS_API_TOKEN\": \"$(json_escape "$dns_api_input")\""
+            dns_configured=true
+            echo -e "${green}已写入 CLOUDFLARE_DNS_API_TOKEN${plain}"
+        fi
+    else
+        echo -e "${yellow}提示：请输入 ${cert_provider} 的环境变量，格式 KEY=VALUE，多个参数可用空格分隔${plain}"
+        read -rp "请输入DNS API参数: " dns_api_input
+        dns_api_input=$(trim_whitespace "$dns_api_input")
+        if [[ -n "$dns_api_input" ]]; then
+            local pairs=() item k v
+            for item in $dns_api_input; do
+                if [[ "$item" == *"="* ]]; then
+                    k="${item%%=*}"
+                    v="${item#*=}"
+                    pairs+=("                    \"$(json_escape "$k")\": \"$(json_escape "$v")\"")
+                fi
+            done
+            if [[ ${#pairs[@]} -gt 0 ]]; then
+                dns_env_block=$(local joined=""; local idx; for idx in "${!pairs[@]}"; do [[ $idx -gt 0 ]] && joined+=","$'\n'; joined+="${pairs[$idx]}"; done; printf '%s' "$joined")
+                dns_configured=true
+                echo -e "${green}已写入 ${cert_provider} DNS 环境变量${plain}"
+            fi
+        fi
+    fi
 }
 
 add_node_config() {
@@ -501,6 +1091,8 @@ add_node_config() {
         esac
     fi
     fastopen=true
+    isreality=""
+    istls=""
     if [ "$NodeType" == "vless" ]; then
         read -rp "请选择是否为reality节点？(y/n)" isreality
     elif [ "$NodeType" == "hysteria" ] || [ "$NodeType" == "hysteria2" ] || [ "$NodeType" == "tuic" ] || [ "$NodeType" == "anytls" ]; then
@@ -514,6 +1106,10 @@ add_node_config() {
 
     certmode="none"
     certdomain="example.com"
+    cert_email="v2bx@github.com"
+    cert_provider="cloudflare"
+    dns_env_block='                    "EnvName": "env1"'
+    dns_configured=false
     if [[ "$isreality" != "y" && "$isreality" != "Y" && ( "$istls" == "y" || "$istls" == "Y" ) ]]; then
         echo -e "${yellow}请选择证书申请模式：${plain}"
         echo -e "${green}1. http模式自动申请，节点域名已正确解析${plain}"
@@ -526,7 +1122,13 @@ add_node_config() {
             3 ) certmode="self" ;;
         esac
         read -rp "请输入节点证书域名(example.com)：" certdomain
-        if [ "$certmode" != "http" ]; then
+        certdomain=$(trim_whitespace "$certdomain")
+        if [ "$certmode" == "dns" ]; then
+            configure_dns_cert_params
+            if [ "$dns_configured" != true ]; then
+                echo -e "${red}未填写 DNS API 凭据，请手动修改配置文件后重启V2bX！${plain}"
+            fi
+        elif [ "$certmode" != "http" ]; then
             echo -e "${red}请手动修改配置文件后重启V2bX！${plain}"
         fi
     fi
@@ -559,10 +1161,10 @@ add_node_config() {
                 "CertDomain": "$certdomain",
                 "CertFile": "/etc/V2bX/fullchain.cer",
                 "KeyFile": "/etc/V2bX/cert.key",
-                "Email": "v2bx@github.com",
-                "Provider": "cloudflare",
+                "Email": "$cert_email",
+                "Provider": "$cert_provider",
                 "DNSEnv": {
-                    "EnvName": "env1"
+${dns_env_block}
                 }
             }
         },
@@ -589,10 +1191,10 @@ EOF
                 "CertDomain": "$certdomain",
                 "CertFile": "/etc/V2bX/fullchain.cer",
                 "KeyFile": "/etc/V2bX/cert.key",
-                "Email": "v2bx@github.com",
-                "Provider": "cloudflare",
+                "Email": "$cert_email",
+                "Provider": "$cert_provider",
                 "DNSEnv": {
-                    "EnvName": "env1"
+${dns_env_block}
                 }
             }
         },
@@ -618,10 +1220,10 @@ EOF
                 "CertDomain": "$certdomain",
                 "CertFile": "/etc/V2bX/fullchain.cer",
                 "KeyFile": "/etc/V2bX/cert.key",
-                "Email": "v2bx@github.com",
-                "Provider": "cloudflare",
+                "Email": "$cert_email",
+                "Provider": "$cert_provider",
                 "DNSEnv": {
-                    "EnvName": "env1"
+${dns_env_block}
                 }
             }
         },
@@ -1007,6 +1609,7 @@ show_usage() {
     echo "V2bX log          - 查看 V2bX 日志"
     echo "V2bX x25519       - 生成 x25519 密钥"
     echo "V2bX generate     - 生成 V2bX 配置文件"
+    echo "V2bX cert         - 申请/续签 HTTP 证书 (自动暂停并恢复80端口服务)"
     echo "V2bX update       - 更新 V2bX"
     echo "V2bX update x.x.x - 安装 V2bX 指定版本"
     echo "V2bX install      - 安装 V2bX"
@@ -1040,11 +1643,12 @@ show_menu() {
   ${green}14.${plain} 升级 V2bX 维护脚本
   ${green}15.${plain} 生成 V2bX 配置文件
   ${green}16.${plain} 放行 VPS 的所有网络端口
-  ${green}17.${plain} 退出脚本
+  ${green}17.${plain} 申请/续签证书 (自动暂停并恢复80端口服务)
+  ${green}18.${plain} 退出脚本
  "
  #后续更新可加入上方字符串中
     show_status
-    echo && read -rp "请输入选择 [0-17]: " num
+    echo && read -rp "请输入选择 [0-18]: " num
 
     case "${num}" in
         0) config ;;
@@ -1064,8 +1668,9 @@ show_menu() {
         14) update_shell ;;
         15) generate_config_file ;;
         16) open_ports ;;
-        17) exit ;;
-        *) echo -e "${red}请输入正确的数字 [0-16]${plain}" ;;
+        17) check_install && apply_cert ;;
+        18) exit ;;
+        *) echo -e "${red}请输入正确的数字 [0-18]${plain}" ;;
     esac
 }
 
@@ -1082,6 +1687,7 @@ if [[ $# > 0 ]]; then
         "update") check_install 0 && update 0 $2 ;;
         "config") config $* ;;
         "generate") generate_config_file ;;
+        "cert") check_install 0 && apply_cert 0 ;;
         "install") check_uninstall 0 && install 0 ;;
         "uninstall") check_install 0 && uninstall 0 ;;
         "x25519") check_install 0 && generate_x25519_key 0 ;;

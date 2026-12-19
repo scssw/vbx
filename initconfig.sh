@@ -15,6 +15,117 @@ check_ipv6_support() {
     fi
 }
 
+json_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    printf '%s' "$s"
+}
+
+trim_whitespace() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
+
+configure_dns_cert_params() {
+    cert_provider="${saved_dns_provider:-cloudflare}"
+    cert_email="v2bx@github.com"
+    dns_env_block='                    "EnvName": "env1"'
+    dns_configured=false
+
+    read -rp "请输入DNS服务商 (直接回车默认 ${cert_provider}，如 cloudflare/alidns/dnspod): " input_provider
+    input_provider=$(trim_whitespace "$input_provider")
+    [[ -n "$input_provider" ]] && cert_provider="$input_provider"
+    saved_dns_provider="$cert_provider"
+
+    if [[ "${cert_provider,,}" == "cloudflare" ]]; then
+        cert_provider="cloudflare"
+        echo -e "${yellow}提示：直接粘贴 Cloudflare API Token 即可（兼容 CLOUDFLARE_DNS_API_TOKEN=xxx / CF_API_TOKEN=xxx，或「邮箱 GlobalKey」）${plain}"
+        local dns_api_input=""
+        if [[ -n "$saved_cf_token" ]]; then
+            read -rp "请输入 Cloudflare API Token (直接回车复用已有Token): " dns_api_input
+        elif [[ -n "$saved_cf_email" && -n "$saved_cf_api_key" ]]; then
+            read -rp "请输入 Cloudflare API Token 或「邮箱 GlobalKey」(直接回车复用已有配置): " dns_api_input
+        else
+            read -rp "请输入 Cloudflare API Token (或「邮箱 GlobalKey」): " dns_api_input
+        fi
+        dns_api_input=$(trim_whitespace "$dns_api_input")
+
+        if [[ -z "$dns_api_input" ]]; then
+            if [[ -n "$saved_cf_token" ]]; then
+                dns_env_block="                    \"CLOUDFLARE_DNS_API_TOKEN\": \"$(json_escape "$saved_cf_token")\""
+                dns_configured=true
+                echo -e "${green}已复用已有 Cloudflare API Token${plain}"
+            elif [[ -n "$saved_cf_email" && -n "$saved_cf_api_key" ]]; then
+                cert_email="$saved_cf_email"
+                dns_env_block=$(printf '                    "CLOUDFLARE_EMAIL": "%s",\n                    "CLOUDFLARE_API_KEY": "%s"' "$(json_escape "$saved_cf_email")" "$(json_escape "$saved_cf_api_key")")
+                dns_configured=true
+                echo -e "${green}已复用已有 Cloudflare Email + API Key${plain}"
+            fi
+        elif [[ "$dns_api_input" =~ ^([Cc][Ll][Oo][Uu][Dd][Ff][Ll][Aa][Rr][Ee]_[Dd][Nn][Ss]_[Aa][Pp][Ii]_[Tt][Oo][Kk][Ee][Nn]|[Cc][Ff]_[Dd][Nn][Ss]_[Aa][Pp][Ii]_[Tt][Oo][Kk][Ee][Nn]|[Cc][Ff]_[Aa][Pp][Ii]_[Tt][Oo][Kk][Ee][Nn]|[Cc][Ff]_[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii]_[Tt][Oo][Kk][Ee][Nn]|[Tt][Oo][Kk][Ee][Nn])[[:space:]]*=[[:space:]]*(.+)$ ]]; then
+            local token_val
+            token_val=$(trim_whitespace "${BASH_REMATCH[2]}")
+            token_val="${token_val%\"}"
+            token_val="${token_val#\"}"
+            saved_cf_token="$token_val"
+            dns_env_block="                    \"CLOUDFLARE_DNS_API_TOKEN\": \"$(json_escape "$token_val")\""
+            dns_configured=true
+            echo -e "${green}已自动识别并写入 CLOUDFLARE_DNS_API_TOKEN${plain}"
+        elif [[ "$dns_api_input" =~ ^([^[:space:],|，]+@[^[:space:],|，]+)[[:space:],|，]+(.+)$ ]]; then
+            local cf_email cf_key
+            cf_email=$(trim_whitespace "${BASH_REMATCH[1]}")
+            cf_key=$(trim_whitespace "${BASH_REMATCH[2]}")
+            saved_cf_email="$cf_email"
+            saved_cf_api_key="$cf_key"
+            cert_email="$cf_email"
+            dns_env_block=$(printf '                    "CLOUDFLARE_EMAIL": "%s",\n                    "CLOUDFLARE_API_KEY": "%s"' "$(json_escape "$cf_email")" "$(json_escape "$cf_key")")
+            dns_configured=true
+            echo -e "${green}已自动拆分并写入 CLOUDFLARE_EMAIL 与 CLOUDFLARE_API_KEY${plain}"
+        elif [[ "$dns_api_input" == *"="* ]]; then
+            local pairs=() item k v
+            for item in $dns_api_input; do
+                if [[ "$item" == *"="* ]]; then
+                    k="${item%%=*}"
+                    v="${item#*=}"
+                    [[ "${k^^}" == "CF_API_TOKEN" || "${k^^}" == "CF_TOKEN" ]] && k="CLOUDFLARE_DNS_API_TOKEN"
+                    pairs+=("                    \"$(json_escape "$k")\": \"$(json_escape "$v")\"")
+                fi
+            done
+            if [[ ${#pairs[@]} -gt 0 ]]; then
+                dns_env_block=$(local joined=""; local idx; for idx in "${!pairs[@]}"; do [[ $idx -gt 0 ]] && joined+=","$'\n'; joined+="${pairs[$idx]}"; done; printf '%s' "$joined")
+                dns_configured=true
+                echo -e "${green}已写入 Cloudflare DNS 环境变量${plain}"
+            fi
+        else
+            saved_cf_token="$dns_api_input"
+            dns_env_block="                    \"CLOUDFLARE_DNS_API_TOKEN\": \"$(json_escape "$dns_api_input")\""
+            dns_configured=true
+            echo -e "${green}已写入 CLOUDFLARE_DNS_API_TOKEN${plain}"
+        fi
+    else
+        echo -e "${yellow}提示：请输入 ${cert_provider} 的环境变量，格式 KEY=VALUE，多个参数可用空格分隔${plain}"
+        read -rp "请输入DNS API参数: " dns_api_input
+        dns_api_input=$(trim_whitespace "$dns_api_input")
+        if [[ -n "$dns_api_input" ]]; then
+            local pairs=() item k v
+            for item in $dns_api_input; do
+                if [[ "$item" == *"="* ]]; then
+                    k="${item%%=*}"
+                    v="${item#*=}"
+                    pairs+=("                    \"$(json_escape "$k")\": \"$(json_escape "$v")\"")
+                fi
+            done
+            if [[ ${#pairs[@]} -gt 0 ]]; then
+                dns_env_block=$(local joined=""; local idx; for idx in "${!pairs[@]}"; do [[ $idx -gt 0 ]] && joined+=","$'\n'; joined+="${pairs[$idx]}"; done; printf '%s' "$joined")
+                dns_configured=true
+                echo -e "${green}已写入 ${cert_provider} DNS 环境变量${plain}"
+            fi
+        fi
+    fi
+}
+
 add_node_config() {
     echo -e "${green}请选择节点核心类型：${plain}"
     echo -e "${green}1. xray${plain}"
@@ -77,6 +188,8 @@ add_node_config() {
         esac
     fi
     fastopen=true
+    isreality=""
+    istls=""
     if [ "$NodeType" == "vless" ]; then
         read -rp "请选择是否为reality节点？(y/n)" isreality
     elif [ "$NodeType" == "hysteria" ] || [ "$NodeType" == "hysteria2" ] || [ "$NodeType" == "tuic" ] || [ "$NodeType" == "anytls" ]; then
@@ -90,6 +203,10 @@ add_node_config() {
 
     certmode="none"
     certdomain="example.com"
+    cert_email="v2bx@github.com"
+    cert_provider="cloudflare"
+    dns_env_block='                    "EnvName": "env1"'
+    dns_configured=false
     if [[ "$isreality" != "y" && "$isreality" != "Y" && ( "$istls" == "y" || "$istls" == "Y" ) ]]; then
         echo -e "${yellow}请选择证书申请模式：${plain}"
         echo -e "${green}1. http模式自动申请，节点域名已正确解析${plain}"
@@ -102,7 +219,13 @@ add_node_config() {
             3 ) certmode="self" ;;
         esac
         read -rp "请输入节点证书域名(example.com)：" certdomain
-        if [ "$certmode" != "http" ]; then
+        certdomain=$(trim_whitespace "$certdomain")
+        if [ "$certmode" == "dns" ]; then
+            configure_dns_cert_params
+            if [ "$dns_configured" != true ]; then
+                echo -e "${red}未填写 DNS API 凭据，请手动修改配置文件后重启V2bX！${plain}"
+            fi
+        elif [ "$certmode" != "http" ]; then
             echo -e "${red}请手动修改配置文件后重启V2bX！${plain}"
         fi
     fi
@@ -135,10 +258,10 @@ add_node_config() {
                 "CertDomain": "$certdomain",
                 "CertFile": "/etc/V2bX/fullchain.cer",
                 "KeyFile": "/etc/V2bX/cert.key",
-                "Email": "v2bx@github.com",
-                "Provider": "cloudflare",
+                "Email": "$cert_email",
+                "Provider": "$cert_provider",
                 "DNSEnv": {
-                    "EnvName": "env1"
+${dns_env_block}
                 }
             }
         },
@@ -165,10 +288,10 @@ EOF
                 "CertDomain": "$certdomain",
                 "CertFile": "/etc/V2bX/fullchain.cer",
                 "KeyFile": "/etc/V2bX/cert.key",
-                "Email": "v2bx@github.com",
-                "Provider": "cloudflare",
+                "Email": "$cert_email",
+                "Provider": "$cert_provider",
                 "DNSEnv": {
-                    "EnvName": "env1"
+${dns_env_block}
                 }
             }
         },
@@ -194,10 +317,10 @@ EOF
                 "CertDomain": "$certdomain",
                 "CertFile": "/etc/V2bX/fullchain.cer",
                 "KeyFile": "/etc/V2bX/cert.key",
-                "Email": "v2bx@github.com",
-                "Provider": "cloudflare",
+                "Email": "$cert_email",
+                "Provider": "$cert_provider",
                 "DNSEnv": {
-                    "EnvName": "env1"
+${dns_env_block}
                 }
             }
         },
@@ -227,9 +350,20 @@ generate_config_file() {
     
     saved_ApiHost=""
     saved_ApiKey=""
+    saved_dns_provider="cloudflare"
+    saved_cf_token=""
+    saved_cf_email=""
+    saved_cf_api_key=""
     if [[ -s "/etc/V2bX/config.json" ]]; then
         saved_ApiHost=$(sed -n 's/.*"ApiHost":[[:space:]]*"\([^"]*\)".*/\1/p' "/etc/V2bX/config.json" | head -n 1)
         saved_ApiKey=$(sed -n 's/.*"ApiKey":[[:space:]]*"\([^"]*\)".*/\1/p' "/etc/V2bX/config.json" | head -n 1)
+        local p
+        p=$(sed -n 's/.*"Provider":[[:space:]]*"\([^"]*\)".*/\1/p' "/etc/V2bX/config.json" | head -n 1)
+        [[ -n "$p" ]] && saved_dns_provider="$p"
+        saved_cf_token=$(sed -n 's/.*"CLOUDFLARE_DNS_API_TOKEN":[[:space:]]*"\([^"]*\)".*/\1/p' "/etc/V2bX/config.json" | head -n 1)
+        [[ -z "$saved_cf_token" ]] && saved_cf_token=$(sed -n 's/.*"CF_DNS_API_TOKEN":[[:space:]]*"\([^"]*\)".*/\1/p' "/etc/V2bX/config.json" | head -n 1)
+        saved_cf_email=$(sed -n 's/.*"CLOUDFLARE_EMAIL":[[:space:]]*"\([^"]*\)".*/\1/p' "/etc/V2bX/config.json" | head -n 1)
+        saved_cf_api_key=$(sed -n 's/.*"CLOUDFLARE_API_KEY":[[:space:]]*"\([^"]*\)".*/\1/p' "/etc/V2bX/config.json" | head -n 1)
     fi
     
     while true; do
@@ -555,13 +689,13 @@ masquerade:
   type: 404
 EOF
     echo -e "${green}V2bX 配置文件生成完成,正在重新启动服务${plain}"
-    if command -v systemctl >/dev/null 2>&1; then
-        systemctl restart V2bX
-    elif command -v service >/dev/null 2>&1; then
-        service V2bX restart
-    elif command -v V2bX >/dev/null 2>&1; then
+    if command -v V2bX >/dev/null 2>&1; then
         V2bX restart
     elif command -v v2bx >/dev/null 2>&1; then
         v2bx restart
+    elif command -v systemctl >/dev/null 2>&1; then
+        systemctl restart V2bX
+    elif command -v service >/dev/null 2>&1; then
+        service V2bX restart
     fi
 }
