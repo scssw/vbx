@@ -79,25 +79,71 @@ elif [[ x"${release}" == x"debian" ]]; then
 fi
 
 install_base() {
+    local missing_pkgs=()
+    local need_ca_update=false
+
+    command -v wget >/dev/null 2>&1 || missing_pkgs+=("wget")
+    command -v curl >/dev/null 2>&1 || missing_pkgs+=("curl")
+    command -v unzip >/dev/null 2>&1 || missing_pkgs+=("unzip")
+    command -v tar >/dev/null 2>&1 || missing_pkgs+=("tar")
+    command -v socat >/dev/null 2>&1 || missing_pkgs+=("socat")
+
+    if [[ x"${release}" != x"alpine" ]]; then
+        if ! command -v crontab >/dev/null 2>&1; then
+            if [[ x"${release}" == x"centos" ]]; then
+                missing_pkgs+=("crontabs")
+            else
+                missing_pkgs+=("cron")
+            fi
+        fi
+    fi
+
+    if [[ ! -s /etc/ssl/certs/ca-certificates.crt && ! -s /etc/pki/tls/certs/ca-bundle.crt && ! -s /etc/ssl/cert.pem ]]; then
+        missing_pkgs+=("ca-certificates")
+        need_ca_update=true
+    fi
+
+    if [[ ${#missing_pkgs[@]} -eq 0 ]]; then
+        echo -e "${green}基础依赖已满足，跳过包管理器更新${plain}"
+        return 0
+    fi
+
+    echo -e "${yellow}正在安装缺失依赖: ${missing_pkgs[*]}${plain}"
+
     if [[ x"${release}" == x"centos" ]]; then
-        yum install epel-release wget curl unzip tar crontabs socat ca-certificates -y >/dev/null 2>&1
-        update-ca-trust force-enable >/dev/null 2>&1
+        yum install -y epel-release "${missing_pkgs[@]}" >/dev/null 2>&1
+        if [[ $need_ca_update == true ]]; then
+            update-ca-trust force-enable >/dev/null 2>&1
+        fi
     elif [[ x"${release}" == x"alpine" ]]; then
-        apk add wget curl unzip tar socat ca-certificates >/dev/null 2>&1
-        update-ca-certificates >/dev/null 2>&1
-    elif [[ x"${release}" == x"debian" ]]; then
-        apt-get update -y >/dev/null 2>&1
-        apt install wget curl unzip tar cron socat ca-certificates -y >/dev/null 2>&1
-        update-ca-certificates >/dev/null 2>&1
-    elif [[ x"${release}" == x"ubuntu" ]]; then
-        apt-get update -y >/dev/null 2>&1
-        apt install wget curl unzip tar cron socat -y >/dev/null 2>&1
-        apt-get install ca-certificates wget -y >/dev/null 2>&1
-        update-ca-certificates >/dev/null 2>&1
+        apk add --no-cache "${missing_pkgs[@]}" >/dev/null 2>&1
+        if [[ $need_ca_update == true ]]; then
+            update-ca-certificates >/dev/null 2>&1
+        fi
+    elif [[ x"${release}" == x"debian" || x"${release}" == x"ubuntu" ]]; then
+        export DEBIAN_FRONTEND=noninteractive
+        export NEEDRESTART_MODE=a
+        export NEEDRESTART_SUSPEND=1
+        local apt_conf
+        apt_conf=$(mktemp)
+        cat <<'EOF' > "$apt_conf"
+#clear APT::Update::Post-Invoke-Success;
+#clear APT::Update::Post-Invoke;
+#clear APT::Update::Post-Invoke-Stats;
+#clear DPkg::Post-Invoke;
+EOF
+        apt-get -c "$apt_conf" update -y -qq
+        apt-get -c "$apt_conf" install -y -qq --no-install-recommends \
+            -o Dpkg::Options::="--force-confdef" \
+            -o Dpkg::Options::="--force-confold" \
+            "${missing_pkgs[@]}"
+        rm -f "$apt_conf"
+        if [[ $need_ca_update == true ]]; then
+            update-ca-certificates >/dev/null 2>&1
+        fi
     elif [[ x"${release}" == x"arch" ]]; then
         pacman -Sy --noconfirm >/dev/null 2>&1
-        pacman -S --noconfirm --needed wget curl unzip tar cron socat >/dev/null 2>&1
-        pacman -S --noconfirm --needed ca-certificates wget >/dev/null 2>&1
+        pacman -S --noconfirm --needed "${missing_pkgs[@]}" >/dev/null 2>&1
     fi
 }
 
@@ -132,13 +178,13 @@ install_V2bX() {
     cd /usr/local/V2bX/
 
     if  [ $# == 0 ] ;then
-        last_version=$(curl -Ls "https://api.github.com/repos/wyusgw/V2bX/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+        last_version=$(curl -fsSL --connect-timeout 10 --max-time 30 "https://api.github.com/repos/wyusgw/V2bX/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
         if [[ ! -n "$last_version" ]]; then
             echo -e "${red}检测 V2bX 版本失败，可能是超出 Github API 限制，请稍后再试，或手动指定 V2bX 版本安装${plain}"
             exit 1
         fi
         echo -e "检测到 V2bX 最新版本：${last_version}，开始安装"
-        wget --no-check-certificate -N --progress=bar -O /usr/local/V2bX/V2bX-linux.zip https://github.com/wyusgw/V2bX/releases/download/${last_version}/V2bX-linux-${arch}.zip
+        wget --no-check-certificate --tries=3 --timeout=15 --progress=bar:force -O /usr/local/V2bX/V2bX-linux.zip https://github.com/wyusgw/V2bX/releases/download/${last_version}/V2bX-linux-${arch}.zip
         if [[ $? -ne 0 ]]; then
             echo -e "${red}下载 V2bX 失败，请确保你的服务器能够下载 Github 的文件${plain}"
             exit 1
@@ -147,14 +193,14 @@ install_V2bX() {
         last_version=$1
         url="https://github.com/wyusgw/V2bX/releases/download/${last_version}/V2bX-linux-${arch}.zip"
         echo -e "开始安装 V2bX $1"
-        wget --no-check-certificate -N --progress=bar -O /usr/local/V2bX/V2bX-linux.zip ${url}
+        wget --no-check-certificate --tries=3 --timeout=15 --progress=bar:force -O /usr/local/V2bX/V2bX-linux.zip ${url}
         if [[ $? -ne 0 ]]; then
             echo -e "${red}下载 V2bX $1 失败，请确保此版本存在${plain}"
             exit 1
         fi
     fi
 
-    unzip V2bX-linux.zip
+    unzip -o -q V2bX-linux.zip
     rm V2bX-linux.zip -f
     chmod +x V2bX
     mkdir /etc/V2bX/ -p
@@ -207,7 +253,7 @@ RestartSec=10
 WantedBy=multi-user.target
 EOF
         systemctl daemon-reload
-        systemctl stop V2bX
+        systemctl stop V2bX >/dev/null 2>&1 || true
         systemctl enable V2bX
         echo -e "${green}V2bX ${last_version}${plain} 安装完成，已设置开机自启"
     fi
@@ -246,7 +292,7 @@ EOF
     if [[ ! -f /etc/V2bX/custom_inbound.json ]]; then
         cp custom_inbound.json /etc/V2bX/
     fi
-    curl -sL https://raw.githubusercontent.com/scssw/vbx/refs/heads/main/V2bX.sh | tr -d '\r' > /usr/bin/V2bX
+    curl -fsSL --connect-timeout 10 --max-time 30 https://raw.githubusercontent.com/scssw/vbx/refs/heads/main/V2bX.sh | tr -d '\r' > /usr/bin/V2bX
     chmod +x /usr/bin/V2bX
     rm -f /usr/bin/v2bx
     ln -sf /usr/bin/V2bX /usr/bin/v2bx
@@ -274,12 +320,22 @@ EOF
     echo "------------------------------------------"
     # 首次安装询问是否生成配置文件
     if [[ $first_install == true ]]; then
-        read -rp "检测到你为第一次安装V2bX,是否自动直接生成配置文件？(y/n): " if_generate
+        if [[ -t 0 ]]; then
+            read -rp "检测到你为第一次安装V2bX,是否自动直接生成配置文件？(y/n): " if_generate
+        elif [[ -r /dev/tty ]]; then
+            read -rp "检测到你为第一次安装V2bX,是否自动直接生成配置文件？(y/n): " if_generate </dev/tty
+        else
+            if_generate="n"
+        fi
         if [[ $if_generate == [Yy] ]]; then
-            curl -sL https://raw.githubusercontent.com/scssw/vbx/refs/heads/main/initconfig.sh | tr -d '\r' > ./initconfig.sh
+            curl -fsSL --connect-timeout 10 --max-time 30 https://raw.githubusercontent.com/scssw/vbx/refs/heads/main/initconfig.sh | tr -d '\r' > ./initconfig.sh
             source ./initconfig.sh
             rm -f ./initconfig.sh
-            generate_config_file
+            if [[ -t 0 ]]; then
+                generate_config_file
+            elif [[ -r /dev/tty ]]; then
+                generate_config_file </dev/tty
+            fi
         fi
     fi
 }
