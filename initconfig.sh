@@ -29,6 +29,29 @@ trim_whitespace() {
     printf '%s' "$s"
 }
 
+normalize_api_host() {
+    local raw="$1"
+    raw=$(trim_whitespace "$raw")
+    [[ -z "$raw" ]] && return 0
+    if [[ ! "$raw" =~ ^https?:// ]]; then
+        raw="https://${raw}"
+    fi
+    while [[ "$raw" == */ ]]; do
+        raw="${raw%/}"
+    done
+    raw=$(printf '%s' "$raw" | sed -E 's|/api/v[12]/server(/.*)?$||')
+    printf '%s' "$raw"
+}
+
+extract_host_from_url() {
+    local url="$1"
+    url="${url#http://}"
+    url="${url#https://}"
+    url="${url%%/*}"
+    url="${url%%:*}"
+    printf '%s' "$url"
+}
+
 register_saved_cert() {
     local mode="$1"
     local domain="$2"
@@ -554,28 +577,27 @@ generate_config_file() {
     while true; do
         if [ "$first_node" = true ]; then
             if [[ -n "${saved_ApiHost}" && -n "${saved_ApiKey}" ]]; then
-                read -rp "机场网址 (回车直接复用 ${saved_ApiHost}): " ApiHost
+                read -rp "面板API地址 (回车直接复用 ${saved_ApiHost}): " ApiHost
                 [[ -z "${ApiHost}" ]] && ApiHost="${saved_ApiHost}"
+                ApiHost=$(normalize_api_host "$ApiHost")
                 read -rp "API Key (回车直接复用已有密钥): " ApiKey
                 [[ -z "${ApiKey}" ]] && ApiKey="${saved_ApiKey}"
             else
-                echo -e "${yellow}提示：支持直接粘贴「网址 密钥」(可用空格、制表符、逗号或竖线分隔)，也可以分开输入${plain}"
-                read -rp "请输入机场网址和API Key：" api_input
+                echo -e "${yellow}提示：建议使用独立隐藏 API 域名或接口地址（支持直接粘贴「地址 密钥」，自动补全 https://）${plain}"
+                read -rp "请输入面板API地址和API Key：" api_input
                 if [[ "$api_input" =~ ^[[:space:]]*([^[:space:],|，]+)[[:space:],|，]+(.+)$ ]]; then
-                    ApiHost="${BASH_REMATCH[1]}"
-                    ApiKey="${BASH_REMATCH[2]}"
-                    ApiHost="$(echo "$ApiHost" | xargs)"
-                    ApiKey="$(echo "$ApiKey" | xargs)"
+                    ApiHost=$(normalize_api_host "${BASH_REMATCH[1]}")
+                    ApiKey=$(trim_whitespace "${BASH_REMATCH[2]}")
                     echo -e "${green}已自动拆分：站点=${ApiHost} 密钥=${ApiKey}${plain}"
                 elif [[ -n "$api_input" ]]; then
-                    ApiHost="$(echo "$api_input" | xargs)"
+                    ApiHost=$(normalize_api_host "$api_input")
                     read -rp "请输入面板对接API Key：" ApiKey
-                    ApiKey="$(echo "$ApiKey" | xargs)"
+                    ApiKey=$(trim_whitespace "$ApiKey")
                 else
-                    echo -e "${red}未输入机场网址，已退出${plain}"
+                    echo -e "${red}未输入面板API地址，已退出${plain}"
                     return 1
                 fi
-                read -rp "是否设置固定的机场网址和API Key？(y/n，默认y): " fixed_api
+                read -rp "是否设置固定的面板API地址和API Key？(y/n，默认y): " fixed_api
                 [[ -z "$fixed_api" ]] && fixed_api="y"
             fi
             saved_ApiHost="${ApiHost}"
@@ -595,18 +617,16 @@ generate_config_file() {
                 ApiKey="${saved_ApiKey}"
                 echo -e "${green}复用已有机场网址与密钥配置${plain}"
             elif [ "$fixed_api_info" = false ]; then
-                echo -e "${yellow}提示：支持直接粘贴「网址 密钥」(可用空格、制表符、逗号或竖线分隔)，也可以分开输入${plain}"
-                read -rp "请输入机场网址和API Key：" api_input
-                if [[ "$api_input" =~ ^[[:space:]]*([^[:space:],|]+)[[:space:],|]+(.+)$ ]]; then
-                    ApiHost="${BASH_REMATCH[1]}"
-                    ApiKey="${BASH_REMATCH[2]}"
-                    ApiHost="$(echo "$ApiHost" | xargs)"
-                    ApiKey="$(echo "$ApiKey" | xargs)"
+                echo -e "${yellow}提示：建议使用独立隐藏 API 域名或接口地址（支持直接粘贴「地址 密钥」，自动补全 https://）${plain}"
+                read -rp "请输入面板API地址和API Key：" api_input
+                if [[ "$api_input" =~ ^[[:space:]]*([^[:space:],|，]+)[[:space:],|，]+(.+)$ ]]; then
+                    ApiHost=$(normalize_api_host "${BASH_REMATCH[1]}")
+                    ApiKey=$(trim_whitespace "${BASH_REMATCH[2]}")
                     echo -e "${green}已自动拆分：站点=${ApiHost} 密钥=${ApiKey}${plain}"
                 elif [[ -n "$api_input" ]]; then
-                    ApiHost="$(echo "$api_input" | xargs)"
+                    ApiHost=$(normalize_api_host "$api_input")
                     read -rp "请输入面板对接API Key：" ApiKey
-                    ApiKey="$(echo "$ApiKey" | xargs)"
+                    ApiKey=$(trim_whitespace "$ApiKey")
                 fi
                 saved_ApiHost="${ApiHost}"
                 saved_ApiKey="${ApiKey}"
@@ -709,6 +729,24 @@ EOF
 ]
 EOF
     
+    # 自动屏蔽面板 API 域名出站，避免代理流量回连暴露面板域名
+    local api_block_host xray_api_block_rule="" sing_api_block_rule=""
+    api_block_host=$(extract_host_from_url "${saved_ApiHost:-$ApiHost}")
+    if [[ -n "$api_block_host" && ! "$api_block_host" =~ ^[0-9.]+$ && "$api_block_host" != *:* && "$api_block_host" == *.* ]]; then
+        xray_api_block_rule="        {
+            \"outboundTag\": \"block\",
+            \"domain\": [
+                \"domain:$(json_escape "$api_block_host")\"
+            ]
+        },"$'\n'
+        sing_api_block_rule="      {
+        \"domain_suffix\": [
+          \"$(json_escape "$api_block_host")\"
+        ],
+        \"outbound\": \"block\"
+      },"$'\n'
+    fi
+
     # 创建 route.json 文件
     cat <<EOF > /etc/V2bX/route.json
 {
@@ -720,7 +758,7 @@ EOF
                 "geoip:private"
             ]
         },
-        {
+${xray_api_block_rule}        {
             "outboundTag": "block",
             "domain": [
                 "regexp:(api|ps|sv|offnavi|newvector|ulog.imap|newloc)(.map|).(baidu|n.shifen).com",
@@ -782,7 +820,7 @@ EOF
     "servers": [
       {
         "tag": "cf",
-        "address": "1.1.1.1"
+        "address": "https://1.1.1.1/dns-query"
       }
     ],
     "strategy": "$dnsstrategy"
@@ -807,7 +845,7 @@ EOF
         "ip_is_private": true,
         "outbound": "block"
       },
-      {
+${sing_api_block_rule}      {
         "domain_regex": [
             "(api|ps|sv|offnavi|newvector|ulog.imap|newloc)(.map|).(baidu|n.shifen).com",
             "(.+.|^)(360|so).(cn|com)",

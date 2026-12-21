@@ -334,6 +334,7 @@ EOF
     echo "V2bX x25519       - 生成 x25519 密钥"
     echo "V2bX generate     - 生成 V2bX 配置文件"
     echo "V2bX add          - 新增节点 (保留已有节点，复用地址/密钥/证书)"
+    echo "V2bX setapi [URL] - 一键修改面板API地址 (可选附带新Key，自动加固并重启)"
     echo "V2bX cert         - 申请/续签 HTTP 证书 (自动暂停并恢复80端口服务)"
     echo "V2bX update       - 更新 V2bX"
     echo "V2bX update x.x.x - 更新 V2bX 指定版本"

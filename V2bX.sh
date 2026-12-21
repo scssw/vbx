@@ -906,6 +906,29 @@ trim_whitespace() {
     printf '%s' "$s"
 }
 
+normalize_api_host() {
+    local raw="$1"
+    raw=$(trim_whitespace "$raw")
+    [[ -z "$raw" ]] && return 0
+    if [[ ! "$raw" =~ ^https?:// ]]; then
+        raw="https://${raw}"
+    fi
+    while [[ "$raw" == */ ]]; do
+        raw="${raw%/}"
+    done
+    raw=$(printf '%s' "$raw" | sed -E 's|/api/v[12]/server(/.*)?$||')
+    printf '%s' "$raw"
+}
+
+extract_host_from_url() {
+    local url="$1"
+    url="${url#http://}"
+    url="${url#https://}"
+    url="${url%%/*}"
+    url="${url%%:*}"
+    printf '%s' "$url"
+}
+
 mask_secret() {
     local s="$1"
     local len=${#s}
@@ -1351,12 +1374,12 @@ prompt_api_credentials() {
         done
     fi
 
-    echo -e "${yellow}提示：支持直接粘贴「网址 密钥」(可用空格、制表符、逗号或竖线分隔)，也可以分开输入${plain}"
+    echo -e "${yellow}提示：建议使用独立隐藏 API 域名或接口地址（支持直接粘贴「地址 密钥」，自动补全 https://）${plain}"
     local api_input=""
     if [[ -n "$saved_ApiHost" ]]; then
-        read -rp "请输入机场网址和API Key (直接回车复用 ${saved_ApiHost}): " api_input
+        read -rp "请输入面板API地址和API Key (直接回车复用 ${saved_ApiHost}): " api_input
     else
-        read -rp "请输入机场网址和API Key：" api_input
+        read -rp "请输入面板API地址和API Key：" api_input
     fi
     api_input=$(trim_whitespace "$api_input")
 
@@ -1367,16 +1390,16 @@ prompt_api_credentials() {
             echo -e "${green}已复用面板配置：${ApiHost}${plain}"
             return 0
         fi
-        echo -e "${red}未输入机场网址，已取消${plain}"
+        echo -e "${red}未输入面板API地址，已取消${plain}"
         return 1
     fi
 
     if [[ "$api_input" =~ ^([^[:space:],|，]+)[[:space:],|，]+(.+)$ ]]; then
-        ApiHost=$(trim_whitespace "${BASH_REMATCH[1]}")
+        ApiHost=$(normalize_api_host "${BASH_REMATCH[1]}")
         ApiKey=$(trim_whitespace "${BASH_REMATCH[2]}")
         echo -e "${green}已自动拆分：站点=${ApiHost} 密钥=$(mask_secret "$ApiKey")${plain}"
     else
-        ApiHost="$api_input"
+        ApiHost=$(normalize_api_host "$api_input")
         if [[ -n "$saved_ApiKey" ]]; then
             read -rp "请输入面板对接API Key (回车复用已有密钥): " ApiKey
             ApiKey=$(trim_whitespace "$ApiKey")
@@ -1866,6 +1889,17 @@ EOF
     fi
 
     if [[ "$force" == "true" || ! -s /etc/V2bX/route.json ]]; then
+        local api_block_host xray_api_block_rule=""
+        api_block_host=$(extract_host_from_url "${saved_ApiHost:-$ApiHost}")
+        if [[ -n "$api_block_host" && ! "$api_block_host" =~ ^[0-9.]+$ && "$api_block_host" != *:* && "$api_block_host" == *.* ]]; then
+            xray_api_block_rule="            {
+                \"type\": \"field\",
+                \"outboundTag\": \"block\",
+                \"domain\": [
+                    \"domain:$(json_escape "$api_block_host")\"
+                ]
+            },"$'\n'
+        fi
         cat <<EOF > /etc/V2bX/route.json
     {
         "domainStrategy": "AsIs",
@@ -1877,7 +1911,7 @@ EOF
                     "geoip:private"
                 ]
             },
-            {
+${xray_api_block_rule}            {
                 "type": "field",
                 "outboundTag": "block",
                 "domain": [
@@ -1937,13 +1971,23 @@ write_sing_support_files() {
         if [ "$ipv6_support" -eq 1 ]; then
             dnsstrategy="prefer_ipv4"
         fi
+        local sing_api_host sing_api_block_rule=""
+        sing_api_host=$(extract_host_from_url "${saved_ApiHost:-$ApiHost}")
+        if [[ -n "$sing_api_host" && ! "$sing_api_host" =~ ^[0-9.]+$ && "$sing_api_host" != *:* && "$sing_api_host" == *.* ]]; then
+            sing_api_block_rule="      {
+        \"domain_suffix\": [
+          \"$(json_escape "$sing_api_host")\"
+        ],
+        \"outbound\": \"block\"
+      },"$'\n'
+        fi
         cat <<EOF > /etc/V2bX/sing_origin.json
 {
   "dns": {
     "servers": [
       {
         "tag": "cf",
-        "address": "1.1.1.1"
+        "address": "https://1.1.1.1/dns-query"
       }
     ],
     "strategy": "$dnsstrategy"
@@ -1968,7 +2012,7 @@ write_sing_support_files() {
         "ip_is_private": true,
         "outbound": "block"
       },
-      {
+${sing_api_block_rule}      {
         "domain_regex": [
             "(api|ps|sv|offnavi|newvector|ulog.imap|newloc)(.map|).(baidu|n.shifen).com",
             "(.+.|^)(360|so).(cn|com)",
@@ -2520,6 +2564,191 @@ EOF
     before_show_menu
 }
 
+change_api_host() {
+    local no_menu=false
+    if [[ "${1:-}" == "0" ]]; then
+        no_menu=true
+        shift
+    fi
+
+    local config_file="/etc/V2bX/config.json"
+    local sing_origin="/etc/V2bX/sing_origin.json"
+    local route_file="/etc/V2bX/route.json"
+
+    if [[ ! -s "$config_file" ]]; then
+        echo -e "${red}未找到 ${config_file}，请先生成 V2bX 配置文件！${plain}"
+        [[ "$no_menu" == false ]] && before_show_menu
+        return 1
+    fi
+
+    local old_hosts
+    old_hosts=$(sed -n 's/.*"ApiHost"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$config_file" | sort -u)
+    echo -e "${yellow}当前配置的面板 API 地址：${plain}"
+    if [[ -n "$old_hosts" ]]; then
+        local h
+        while IFS= read -r h; do
+            [[ -n "$h" ]] && echo -e "  - ${green}${h}${plain}"
+        done <<< "$old_hosts"
+    fi
+
+    local new_host="" new_key=""
+    if [[ $# -ge 1 && -n "$1" ]]; then
+        new_host=$(normalize_api_host "$1")
+        [[ $# -ge 2 && -n "$2" ]] && new_key=$(trim_whitespace "$2")
+    else
+        echo -e "${yellow}提示：可直接输入新域名（如 get.example.com），或「新地址 新密钥」用空格分隔${plain}"
+        local api_input=""
+        read -rp "请输入新的面板 API 地址 (可附带新 Key): " api_input
+        api_input=$(trim_whitespace "$api_input")
+        if [[ -z "$api_input" ]]; then
+            echo -e "${red}未输入新地址，已取消${plain}"
+            [[ "$no_menu" == false ]] && before_show_menu
+            return 1
+        fi
+        if [[ "$api_input" =~ ^([^[:space:],|，]+)[[:space:],|，]+(.+)$ ]]; then
+            new_host=$(normalize_api_host "${BASH_REMATCH[1]}")
+            new_key=$(trim_whitespace "${BASH_REMATCH[2]}")
+        else
+            new_host=$(normalize_api_host "$api_input")
+        fi
+    fi
+
+    if [[ -z "$new_host" ]]; then
+        echo -e "${red}新地址无效，已取消${plain}"
+        [[ "$no_menu" == false ]] && before_show_menu
+        return 1
+    fi
+
+    cp -af "$config_file" "${config_file}.bak"
+    [[ -s "$sing_origin" ]] && cp -af "$sing_origin" "${sing_origin}.bak"
+    [[ -s "$route_file" ]] && cp -af "$route_file" "${route_file}.bak"
+
+    local updated_via=""
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$config_file" "$sing_origin" "$route_file" "$new_host" "$new_key" <<'PY'
+import json, os, sys
+
+cfg_path, sing_path, route_path, new_host, new_key = sys.argv[1:6]
+
+def host_from_url(u):
+    u = str(u or "").strip()
+    for p in ("https://", "http://"):
+        if u.startswith(p):
+            u = u[len(p):]
+    return u.split("/", 1)[0].split(":", 1)[0].strip().lower()
+
+MULTI_TLD = {
+    "co.uk", "org.uk", "ac.uk", "gov.uk",
+    "com.cn", "net.cn", "org.cn", "gov.cn",
+    "com.hk", "com.tw", "com.au", "co.jp",
+    "pages.dev", "workers.dev", "github.io", "eu.org", "us.kg"
+}
+
+def collect_block_domains(urls):
+    out = []
+    for u in urls:
+        h = host_from_url(u)
+        if not h or "." not in h or ":" in h or all(ch.isdigit() or ch == "." for ch in h):
+            continue
+        parts = h.split(".")
+        target = h if (len(parts) < 3 or ".".join(parts[-2:]) in MULTI_TLD) else ".".join(parts[-2:])
+        if target not in out:
+            out.append(target)
+    return out
+
+with open(cfg_path, "r", encoding="utf-8") as f:
+    cfg = json.load(f)
+
+old_urls = []
+for n in cfg.get("Nodes") or []:
+    if isinstance(n, dict) and "ApiHost" in n:
+        if n.get("ApiHost"):
+            old_urls.append(n["ApiHost"])
+        n["ApiHost"] = new_host
+        if new_key:
+            n["ApiKey"] = new_key
+
+with open(cfg_path, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, indent=4, ensure_ascii=False)
+    f.write("\n")
+
+block_domains = collect_block_domains(old_urls + [new_host])
+
+if block_domains and os.path.isfile(sing_path) and os.path.getsize(sing_path) > 0:
+    try:
+        with open(sing_path, "r", encoding="utf-8") as f:
+            so = json.load(f)
+        for srv in (so.get("dns") or {}).get("servers") or []:
+            if isinstance(srv, dict) and srv.get("address") == "1.1.1.1":
+                srv["address"] = "https://1.1.1.1/dns-query"
+        rules = (so.get("route") or {}).get("rules")
+        if isinstance(rules, list):
+            existing = {str(d).lower() for r in rules if isinstance(r, dict) and r.get("outbound") == "block" for d in (r.get("domain_suffix") or [])}
+            missing = [d for d in block_domains if d not in existing]
+            if missing:
+                rules.insert(1 if rules else 0, {"domain_suffix": missing, "outbound": "block"})
+        with open(sing_path, "w", encoding="utf-8") as f:
+            json.dump(so, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+    except Exception:
+        pass
+
+if block_domains and os.path.isfile(route_path) and os.path.getsize(route_path) > 0:
+    try:
+        with open(route_path, "r", encoding="utf-8") as f:
+            rt = json.load(f)
+        rules = rt.get("rules")
+        if isinstance(rules, list):
+            existing = {str(d).lower() for r in rules if isinstance(r, dict) and r.get("outboundTag") == "block" for d in (r.get("domain") or [])}
+            missing = [f"domain:{d}" for d in block_domains if f"domain:{d}" not in existing]
+            if missing:
+                rules.insert(1 if rules else 0, {"outboundTag": "block", "domain": missing})
+        with open(route_path, "w", encoding="utf-8") as f:
+            json.dump(rt, f, indent=4, ensure_ascii=False)
+            f.write("\n")
+    except Exception:
+        pass
+PY
+        updated_via="python3"
+    elif command -v jq >/dev/null 2>&1; then
+        local tmp_cfg
+        tmp_cfg=$(mktemp)
+        if [[ -n "$new_key" ]]; then
+            jq --arg h "$new_host" --arg k "$new_key" '(.Nodes[]? | select(has("ApiHost"))) |= (.ApiHost = $h | .ApiKey = $k)' "$config_file" > "$tmp_cfg"
+        else
+            jq --arg h "$new_host" '(.Nodes[]? | select(has("ApiHost"))) |= (.ApiHost = $h)' "$config_file" > "$tmp_cfg"
+        fi
+        if [[ -s "$tmp_cfg" ]]; then
+            mv -f "$tmp_cfg" "$config_file"
+            updated_via="jq"
+        else
+            rm -f "$tmp_cfg"
+        fi
+    fi
+
+    if [[ -z "$updated_via" ]]; then
+        local esc_host esc_key
+        esc_host=$(printf '%s' "$new_host" | sed 's/[&|\\]/\\&/g')
+        sed -i -E "s|(\"ApiHost\"[[:space:]]*:[[:space:]]*\")[^\"]*(\")|\1${esc_host}\2|g" "$config_file"
+        if [[ -n "$new_key" ]]; then
+            esc_key=$(printf '%s' "$new_key" | sed 's/[&|\\]/\\&/g')
+            sed -i -E "s|(\"ApiKey\"[[:space:]]*:[[:space:]]*\")[^\"]*(\")|\1${esc_key}\2|g" "$config_file"
+        fi
+    fi
+
+    echo -e "${green}已将面板 API 地址更新为：${new_host}${plain}"
+    [[ -n "$new_key" ]] && echo -e "${green}已同步更新 API Key：$(mask_secret "$new_key")${plain}"
+    restart 0
+    check_status
+    if [[ $? != 0 && -s "${sing_origin}.bak" ]]; then
+        echo -e "${yellow}检测到重启异常，回退 sing_origin.json DNS 后重试...${plain}"
+        cp -af "${sing_origin}.bak" "$sing_origin"
+        restart 0
+    fi
+
+    [[ "$no_menu" == false ]] && before_show_menu
+}
+
 # 放开防火墙端口
 open_ports() {
     systemctl stop firewalld.service 2>/dev/null
@@ -2551,6 +2780,7 @@ show_usage() {
     echo "V2bX x25519       - 生成 x25519 密钥"
     echo "V2bX generate     - 生成 V2bX 配置文件"
     echo "V2bX add          - 新增节点 (保留已有节点，复用地址/密钥/证书)"
+    echo "V2bX setapi [URL] - 一键修改面板API地址 (可选附带新Key，自动加固并重启)"
     echo "V2bX cert         - 申请/续签 HTTP 证书 (自动暂停并恢复80端口服务)"
     echo "V2bX update       - 更新 V2bX"
     echo "V2bX update x.x.x - 安装 V2bX 指定版本"
@@ -2587,11 +2817,12 @@ show_menu() {
   ${green}16.${plain} 放行 VPS 的所有网络端口
   ${green}17.${plain} 申请/续签证书 (自动暂停并恢复80端口服务)
   ${green}18.${plain} 新增节点 (保留已有节点，复用地址/密钥/证书)
-  ${green}19.${plain} 退出脚本
+  ${green}19.${plain} 一键修改面板 API 地址 (保留所有节点/证书并重启)
+  ${green}20.${plain} 退出脚本
  "
  #后续更新可加入上方字符串中
     show_status
-    echo && read -rp "请输入选择 [0-19]: " num
+    echo && read -rp "请输入选择 [0-20]: " num
 
     case "${num}" in
         0) config ;;
@@ -2613,8 +2844,9 @@ show_menu() {
         16) open_ports ;;
         17) check_install && apply_cert ;;
         18) add_node ;;
-        19) exit ;;
-        *) echo -e "${red}请输入正确的数字 [0-19]${plain}" ;;
+        19) change_api_host ;;
+        20) exit ;;
+        *) echo -e "${red}请输入正确的数字 [0-20]${plain}" ;;
     esac
 }
 
@@ -2632,6 +2864,7 @@ if [[ $# > 0 ]]; then
         "config") config $* ;;
         "generate") generate_config_file ;;
         "add"|"add_node"|"addnode") add_node 0 ;;
+        "setapi"|"api"|"host") shift; change_api_host 0 "$@" ;;
         "cert") check_install 0 && apply_cert 0 ;;
         "install") check_uninstall 0 && install 0 ;;
         "uninstall") check_install 0 && uninstall 0 ;;

@@ -14,5 +14,18 @@ Find the source code here: [InazumaV/V2bX](https://github.com/InazumaV/V2bX)
 # 一键安装
 
 ```bash
-wget -N https://raw.githubusercontent.com/scssw/vbx/refs/heads/main/install.sh && bash install.sh
+curl -sL https://raw.githubusercontent.com/scssw/vbx/refs/heads/main/install.sh | tr -d '\r' | bash
+```
+
+# 一键修改面板 API 地址（旧节点无需重装）
+
+```bash
+# 直接指定新地址（自动补全 https://，自动备份、加固并重启 V2bX）
+curl -sL https://raw.githubusercontent.com/scssw/vbx/refs/heads/main/setapi.sh | tr -d '\r' | bash -s -- https://api.example.com
+
+# 或交互式输入
+curl -sL https://raw.githubusercontent.com/scssw/vbx/refs/heads/main/setapi.sh | tr -d '\r' | bash
+
+# 已升级管理脚本的机器也可直接运行
+V2bX setapi https://api.example.com
 ```
