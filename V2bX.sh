@@ -2749,6 +2749,681 @@ PY
     [[ "$no_menu" == false ]] && before_show_menu
 }
 
+# 管理节点落地出站 (支持为指定 NodeID 绑定/移除 socks5:// 或 vless:// 出站，兼容 xray 与 sing 内核)
+manage_outbound() {
+    local no_menu=false
+    if [[ "${1:-}" == "0" ]]; then
+        no_menu=true
+        shift
+    fi
+
+    local config_file="/etc/V2bX/config.json"
+    local outbound_file="/etc/V2bX/custom_outbound.json"
+    local route_file="/etc/V2bX/route.json"
+    local sing_origin="/etc/V2bX/sing_origin.json"
+
+    if [[ ! -s "$config_file" ]]; then
+        echo -e "${red}未找到 ${config_file}，请先生成 V2bX 配置文件！${plain}"
+        [[ "$no_menu" == false ]] && before_show_menu
+        return 1
+    fi
+
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo -e "${red}当前环境缺少 python3，无法解析落地链接并更新 JSON 配置。请先安装 python3 后重试！${plain}"
+        [[ "$no_menu" == false ]] && before_show_menu
+        return 1
+    fi
+
+    local sub_action="${1:-}"
+    local cli_node_id="${2:-}"
+    local cli_uri="${3:-}"
+
+    _outbound_py_exec() {
+        python3 - "$config_file" "$outbound_file" "$route_file" "$sing_origin" "$@" <<'PY'
+import base64
+import json
+import os
+import sys
+import urllib.parse
+
+config_file, outbound_file, route_file, sing_origin = sys.argv[1:5]
+action = sys.argv[5] if len(sys.argv) > 5 else "list"
+arg_node_id = sys.argv[6] if len(sys.argv) > 6 else ""
+arg_uri = sys.argv[7] if len(sys.argv) > 7 else ""
+
+def load_json(path, default):
+    if not os.path.exists(path) or os.path.getsize(path) == 0:
+        return default
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+def save_json(path, data):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=4)
+        f.write("\n")
+
+def compute_node_tag(node):
+    name = (node.get("Name") or "").strip()
+    if name:
+        return name
+    api_host = (node.get("ApiHost") or "").strip()
+    ntype = (node.get("NodeType") or "").strip().lower()
+    if ntype == "v2ray":
+        ntype = "vmess"
+    nid = node.get("NodeID")
+    return f"[{api_host}]-{ntype}:{nid}"
+
+def mask_secret(s):
+    if not s:
+        return ""
+    if len(s) <= 4:
+        return "*" * len(s)
+    return s[:2] + "***" + s[-2:]
+
+def describe_outbound(ob, core):
+    if not isinstance(ob, dict):
+        return "未知"
+    if core == "xray":
+        proto = ob.get("protocol", "?")
+        if proto == "socks":
+            srv = (ob.get("settings") or {}).get("servers", [{}])[0]
+            addr = srv.get("address", "?")
+            port = srv.get("port", "?")
+            users = srv.get("users") or []
+            auth = f" (user={users[0].get('user','')})" if users else ""
+            return f"socks5://{addr}:{port}{auth}"
+        if proto == "vless":
+            vnext = (ob.get("settings") or {}).get("vnext", [{}])[0]
+            addr = vnext.get("address", "?")
+            port = vnext.get("port", "?")
+            ss = ob.get("streamSettings") or {}
+            net = ss.get("network", "tcp")
+            sec = ss.get("security", "none")
+            return f"vless://{addr}:{port} ({net}/{sec})"
+        return proto
+    else:
+        proto = ob.get("type", "?")
+        addr = ob.get("server", "?")
+        port = ob.get("server_port", "?")
+        if proto == "socks":
+            u = ob.get("username", "")
+            auth = f" (user={u})" if u else ""
+            return f"socks5://{addr}:{port}{auth}"
+        if proto == "vless":
+            net = (ob.get("transport") or {}).get("type", "tcp")
+            tls = ob.get("tls") or {}
+            sec = "reality" if (tls.get("reality") or {}).get("enabled") else ("tls" if tls.get("enabled") else "none")
+            return f"vless://{addr}:{port} ({net}/{sec})"
+        return proto
+
+def parse_socks_uri(uri):
+    parsed = urllib.parse.urlsplit(uri)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("socks5", "socks5h", "socks"):
+        raise ValueError("不支持的 socks 协议头")
+    host = parsed.hostname
+    port = parsed.port
+    if not host or not port:
+        raise ValueError("socks5 链接缺少主机或端口，格式示例: socks5://user:pass@1.2.3.4:1080")
+    user = urllib.parse.unquote(parsed.username) if parsed.username is not None else ""
+    password = urllib.parse.unquote(parsed.password) if parsed.password is not None else ""
+    # 兼容 socks://base64(user:pass)@host:port 格式
+    if scheme == "socks" and user and not password:
+        try:
+            padded = user + "=" * ((4 - len(user) % 4) % 4)
+            decoded = base64.b64decode(padded).decode("utf-8")
+            if ":" in decoded:
+                user, password = decoded.split(":", 1)
+        except Exception:
+            pass
+    return {"proto": "socks5", "host": host, "port": int(port), "user": user, "pass": password}
+
+def parse_vless_uri(uri):
+    parsed = urllib.parse.urlsplit(uri)
+    if parsed.scheme.lower() != "vless":
+        raise ValueError("不是有效的 vless:// 链接")
+    uuid = urllib.parse.unquote(parsed.username or "")
+    host = parsed.hostname
+    port = parsed.port
+    if not uuid or not host or not port:
+        raise ValueError("vless 链接缺少 UUID、主机或端口")
+    q = {k: v[-1] for k, v in urllib.parse.parse_qs(parsed.query, keep_blank_values=True).items()}
+    security = (q.get("security") or "none").lower()
+    net = (q.get("type") or "tcp").lower()
+    if net == "raw":
+        net = "tcp"
+    flow = q.get("flow") or ""
+    encryption = q.get("encryption") or "none"
+    sni = q.get("sni") or q.get("servername") or ""
+    fp = q.get("fp") or ""
+    alpn = [x.strip() for x in (q.get("alpn") or "").split(",") if x.strip()]
+    allow_insecure = (q.get("allowInsecure") or q.get("insecure") or "0").lower() in ("1", "true", "yes")
+    pbk = q.get("pbk") or ""
+    sid = q.get("sid") or ""
+    spx = q.get("spx") or ""
+    path = q.get("path") or "/"
+    ws_host = q.get("host") or ""
+    service_name = q.get("serviceName") or ""
+    mode = q.get("mode") or ""
+    if security == "reality" and not pbk:
+        raise ValueError("VLESS Reality 链接缺少 pbk (publicKey) 参数")
+    return {
+        "proto": "vless",
+        "uuid": uuid,
+        "host": host,
+        "port": int(port),
+        "security": security,
+        "network": net,
+        "flow": flow,
+        "encryption": encryption,
+        "sni": sni,
+        "fp": fp,
+        "alpn": alpn,
+        "allow_insecure": allow_insecure,
+        "pbk": pbk,
+        "sid": sid,
+        "spx": spx,
+        "path": path,
+        "ws_host": ws_host,
+        "service_name": service_name,
+        "mode": mode,
+    }
+
+def build_xray_outbound(tag, info):
+    if info["proto"] == "socks5":
+        srv = {"address": info["host"], "port": info["port"]}
+        if info["user"] or info["pass"]:
+            srv["users"] = [{"user": info["user"], "pass": info["pass"]}]
+        return {
+            "tag": tag,
+            "protocol": "socks",
+            "settings": {"servers": [srv]},
+        }
+    # vless
+    user_obj = {
+        "id": info["uuid"],
+        "encryption": info["encryption"] or "none",
+    }
+    if info["flow"]:
+        user_obj["flow"] = info["flow"]
+    stream = {"network": info["network"], "security": info["security"]}
+    if info["security"] == "tls":
+        tls_cfg = {"allowInsecure": info["allow_insecure"]}
+        if info["sni"]:
+            tls_cfg["serverName"] = info["sni"]
+        if info["fp"]:
+            tls_cfg["fingerprint"] = info["fp"]
+        if info["alpn"]:
+            tls_cfg["alpn"] = info["alpn"]
+        stream["tlsSettings"] = tls_cfg
+    elif info["security"] == "reality":
+        stream["realitySettings"] = {
+            "show": False,
+            "fingerprint": info["fp"] or "chrome",
+            "serverName": info["sni"] or info["host"],
+            "publicKey": info["pbk"],
+            "shortId": info["sid"],
+            "spiderX": info["spx"] or "/",
+        }
+    if info["network"] == "ws":
+        ws_cfg = {"path": info["path"] or "/"}
+        if info["ws_host"]:
+            ws_cfg["headers"] = {"Host": info["ws_host"]}
+        stream["wsSettings"] = ws_cfg
+    elif info["network"] == "grpc":
+        grpc_cfg = {"serviceName": info["service_name"]}
+        if info["mode"] == "multi":
+            grpc_cfg["multiMode"] = True
+        stream["grpcSettings"] = grpc_cfg
+    elif info["network"] == "httpupgrade":
+        hu_cfg = {"path": info["path"] or "/"}
+        if info["ws_host"]:
+            hu_cfg["host"] = info["ws_host"]
+        stream["httpupgradeSettings"] = hu_cfg
+    elif info["network"] in ("xhttp", "splithttp"):
+        stream["network"] = "xhttp"
+        xh_cfg = {"path": info["path"] or "/"}
+        if info["ws_host"]:
+            xh_cfg["host"] = info["ws_host"]
+        if info["mode"]:
+            xh_cfg["mode"] = info["mode"]
+        stream["xhttpSettings"] = xh_cfg
+    return {
+        "tag": tag,
+        "protocol": "vless",
+        "settings": {
+            "vnext": [
+                {
+                    "address": info["host"],
+                    "port": info["port"],
+                    "users": [user_obj],
+                }
+            ]
+        },
+        "streamSettings": stream,
+    }
+
+def build_sing_outbound(tag, info):
+    if info["proto"] == "socks5":
+        ob = {
+            "tag": tag,
+            "type": "socks",
+            "server": info["host"],
+            "server_port": info["port"],
+            "version": "5",
+        }
+        if info["user"]:
+            ob["username"] = info["user"]
+        if info["pass"]:
+            ob["password"] = info["pass"]
+        return ob
+    # vless
+    ob = {
+        "tag": tag,
+        "type": "vless",
+        "server": info["host"],
+        "server_port": info["port"],
+        "uuid": info["uuid"],
+    }
+    if info["flow"]:
+        ob["flow"] = info["flow"]
+    if info["security"] in ("tls", "reality"):
+        tls_cfg = {
+            "enabled": True,
+            "server_name": info["sni"] or info["host"],
+            "insecure": info["allow_insecure"],
+        }
+        if info["alpn"]:
+            tls_cfg["alpn"] = info["alpn"]
+        if info["fp"] or info["security"] == "reality":
+            tls_cfg["utls"] = {"enabled": True, "fingerprint": info["fp"] or "chrome"}
+        if info["security"] == "reality":
+            tls_cfg["reality"] = {
+                "enabled": True,
+                "public_key": info["pbk"],
+                "short_id": info["sid"],
+            }
+        ob["tls"] = tls_cfg
+    if info["network"] == "ws":
+        tr = {"type": "ws", "path": info["path"] or "/"}
+        if info["ws_host"]:
+            tr["headers"] = {"Host": info["ws_host"]}
+        ob["transport"] = tr
+    elif info["network"] == "grpc":
+        ob["transport"] = {"type": "grpc", "service_name": info["service_name"]}
+    elif info["network"] == "httpupgrade":
+        tr = {"type": "httpupgrade", "path": info["path"] or "/"}
+        if info["ws_host"]:
+            tr["host"] = info["ws_host"]
+        ob["transport"] = tr
+    return ob
+
+cfg = load_json(config_file, {})
+nodes = cfg.get("Nodes") or []
+if not isinstance(nodes, list) or not nodes:
+    print("ERROR: config.json 中没有有效节点", file=sys.stderr)
+    sys.exit(2)
+
+xray_obs = load_json(outbound_file, [])
+if not isinstance(xray_obs, list):
+    xray_obs = []
+xray_route = load_json(route_file, {"domainStrategy": "AsIs", "rules": []})
+if not isinstance(xray_route, dict):
+    xray_route = {"domainStrategy": "AsIs", "rules": []}
+xray_route.setdefault("domainStrategy", "AsIs")
+xray_route.setdefault("rules", [])
+
+sing_cfg = load_json(sing_origin, {})
+if not isinstance(sing_cfg, dict):
+    sing_cfg = {}
+
+def get_binding(node):
+    core = (node.get("Core") or "xray").lower()
+    nid = node.get("NodeID")
+    out_tag = f"landing_node_{nid}"
+    if core == "xray":
+        ob = next((x for x in xray_obs if isinstance(x, dict) and x.get("tag") == out_tag), None)
+        return describe_outbound(ob, "xray") if ob else None
+    elif core == "sing":
+        obs = sing_cfg.get("outbounds") or []
+        ob = next((x for x in obs if isinstance(x, dict) and x.get("tag") == out_tag), None)
+        return describe_outbound(ob, "sing") if ob else None
+    return None
+
+if action == "list":
+    for idx, n in enumerate(nodes, 1):
+        nid = n.get("NodeID")
+        core = (n.get("Core") or "xray").lower()
+        ntype = n.get("NodeType") or "?"
+        tag = compute_node_tag(n)
+        bind = get_binding(n)
+        status = f"已绑定 -> {bind}" if bind else "未绑定 (直连)"
+        if core not in ("xray", "sing"):
+            status = f"当前核心 {core} 不支持自定义落地出站"
+        print(f"  [{idx}] NodeID={nid} | Core={core} | 协议={ntype} | 落地={status}")
+    sys.exit(0)
+
+if action == "default_node":
+    if len(nodes) == 1:
+        print(nodes[0].get("NodeID", ""))
+    sys.exit(0)
+
+# Match target node(s) by NodeID
+try:
+    target_nid = int(arg_node_id)
+except Exception:
+    print(f"ERROR: 无效的 NodeID: {arg_node_id}", file=sys.stderr)
+    sys.exit(3)
+
+matched = [n for n in nodes if int(n.get("NodeID", -1)) == target_nid]
+if not matched:
+    print(f"ERROR: 在 config.json 中未找到 NodeID={target_nid}", file=sys.stderr)
+    sys.exit(4)
+
+node = matched[0]
+core = (node.get("Core") or "xray").lower()
+if core not in ("xray", "sing"):
+    print(f"ERROR: NodeID={target_nid} 使用的是 {core} 核心，不支持通过 route.json/sing_origin.json 绑定落地出站（如需支持请改用 sing 核心）", file=sys.stderr)
+    sys.exit(5)
+
+in_tag = compute_node_tag(node)
+out_tag = f"landing_node_{target_nid}"
+
+if action == "set":
+    uri = arg_uri.strip()
+    low = uri.lower()
+    if low.startswith(("socks5://", "socks5h://", "socks://")):
+        info = parse_socks_uri(uri)
+    elif low.startswith("vless://"):
+        info = parse_vless_uri(uri)
+    else:
+        print("ERROR: 仅支持 socks5://、socks:// 或 vless:// 开头的落地链接", file=sys.stderr)
+        sys.exit(6)
+
+    if core == "xray":
+        # Ensure config.json xray core points to OutboundConfigPath & RouteConfigPath
+        cfg_changed = False
+        for c in cfg.get("Cores") or []:
+            if isinstance(c, dict) and (c.get("Type") or "").lower() == "xray":
+                if not c.get("OutboundConfigPath"):
+                    c["OutboundConfigPath"] = outbound_file
+                    cfg_changed = True
+                if not c.get("RouteConfigPath"):
+                    c["RouteConfigPath"] = route_file
+                    cfg_changed = True
+        if cfg_changed:
+            save_json(config_file, cfg)
+
+        # Update custom_outbound.json (keep default freedom outbound at index 0)
+        new_ob = build_xray_outbound(out_tag, info)
+        xray_obs = [x for x in xray_obs if not (isinstance(x, dict) and x.get("tag") == out_tag)]
+        xray_obs.append(new_ob)
+        save_json(outbound_file, xray_obs)
+
+        # Update route.json: remove old rule for this out_tag / in_tag and append after block rules
+        rules = []
+        for r in xray_route.get("rules") or []:
+            if isinstance(r, dict) and (r.get("outboundTag") == out_tag or (r.get("inboundTag") == [in_tag] and r.get("outboundTag", "").startswith("landing_node_"))):
+                continue
+            rules.append(r)
+        rules.append({
+            "type": "field",
+            "inboundTag": [in_tag],
+            "outboundTag": out_tag,
+        })
+        xray_route["rules"] = rules
+        save_json(route_file, xray_route)
+        print(f"OK|xray|{target_nid}|{in_tag}|{out_tag}|{describe_outbound(new_ob, 'xray')}")
+    else:
+        # sing core
+        if not sing_cfg:
+            print("ERROR: 未找到有效的 sing_origin.json，请先生成 sing 核心配置", file=sys.stderr)
+            sys.exit(7)
+        cfg_changed = False
+        for c in cfg.get("Cores") or []:
+            if isinstance(c, dict) and (c.get("Type") or "").lower() == "sing":
+                if not c.get("OriginalPath"):
+                    c["OriginalPath"] = sing_origin
+                    cfg_changed = True
+        if cfg_changed:
+            save_json(config_file, cfg)
+
+        new_ob = build_sing_outbound(out_tag, info)
+        obs = [x for x in (sing_cfg.get("outbounds") or []) if not (isinstance(x, dict) and x.get("tag") == out_tag)]
+        obs.append(new_ob)
+        sing_cfg["outbounds"] = obs
+
+        route_obj = sing_cfg.setdefault("route", {})
+        old_rules = route_obj.get("rules") or []
+        clean_rules = []
+        for r in old_rules:
+            if isinstance(r, dict) and (r.get("outbound") == out_tag or (r.get("inbound") == [in_tag] and str(r.get("outbound", "")).startswith("landing_node_"))):
+                continue
+            clean_rules.append(r)
+        new_rule = {"inbound": [in_tag], "outbound": out_tag}
+        # Insert BEFORE the catch-all direct rule (e.g., {"outbound": "direct", "network": ["udp","tcp"]})
+        insert_pos = len(clean_rules)
+        for i, r in enumerate(clean_rules):
+            if isinstance(r, dict) and r.get("outbound") == "direct" and set(r.keys()) <= {"outbound", "network"}:
+                insert_pos = i
+                break
+        clean_rules.insert(insert_pos, new_rule)
+        route_obj["rules"] = clean_rules
+        save_json(sing_origin, sing_cfg)
+        print(f"OK|sing|{target_nid}|{in_tag}|{out_tag}|{describe_outbound(new_ob, 'sing')}")
+    sys.exit(0)
+
+if action == "del":
+    removed = False
+    if core == "xray":
+        new_obs = [x for x in xray_obs if not (isinstance(x, dict) and x.get("tag") == out_tag)]
+        if len(new_obs) != len(xray_obs):
+            save_json(outbound_file, new_obs)
+            removed = True
+        old_rules = xray_route.get("rules") or []
+        new_rules = [r for r in old_rules if not (isinstance(r, dict) and (r.get("outboundTag") == out_tag or (r.get("inboundTag") == [in_tag] and r.get("outboundTag", "").startswith("landing_node_"))))]
+        if len(new_rules) != len(old_rules):
+            xray_route["rules"] = new_rules
+            save_json(route_file, xray_route)
+            removed = True
+    else:
+        obs = sing_cfg.get("outbounds") or []
+        new_obs = [x for x in obs if not (isinstance(x, dict) and x.get("tag") == out_tag)]
+        if len(new_obs) != len(obs):
+            sing_cfg["outbounds"] = new_obs
+            removed = True
+        route_obj = sing_cfg.get("route") or {}
+        old_rules = route_obj.get("rules") or []
+        new_rules = [r for r in old_rules if not (isinstance(r, dict) and (r.get("outbound") == out_tag or (r.get("inbound") == [in_tag] and str(r.get("outbound", "")).startswith("landing_node_"))))]
+        if len(new_rules) != len(old_rules):
+            route_obj["rules"] = new_rules
+            sing_cfg["route"] = route_obj
+            removed = True
+        if removed:
+            save_json(sing_origin, sing_cfg)
+    if removed:
+        print(f"DEL_OK|{core}|{target_nid}|{out_tag}")
+    else:
+        print(f"DEL_NONE|{core}|{target_nid}|{out_tag}")
+    sys.exit(0)
+PY
+    }
+
+    _outbound_backup() {
+        cp -af "$config_file" "${config_file}.outbound.bak" 2>/dev/null || true
+        [[ -s "$outbound_file" ]] && cp -af "$outbound_file" "${outbound_file}.outbound.bak" 2>/dev/null || true
+        [[ -s "$route_file" ]] && cp -af "$route_file" "${route_file}.outbound.bak" 2>/dev/null || true
+        [[ -s "$sing_origin" ]] && cp -af "$sing_origin" "${sing_origin}.outbound.bak" 2>/dev/null || true
+    }
+
+    _outbound_rollback() {
+        [[ -s "${config_file}.outbound.bak" ]] && cp -af "${config_file}.outbound.bak" "$config_file" 2>/dev/null || true
+        [[ -s "${outbound_file}.outbound.bak" ]] && cp -af "${outbound_file}.outbound.bak" "$outbound_file" 2>/dev/null || true
+        [[ -s "${route_file}.outbound.bak" ]] && cp -af "${route_file}.outbound.bak" "$route_file" 2>/dev/null || true
+        [[ -s "${sing_origin}.outbound.bak" ]] && cp -af "${sing_origin}.outbound.bak" "$sing_origin" 2>/dev/null || true
+    }
+
+    # Ensure support files exist if xray/sing is in config.json
+    if grep -qi '"xray"' "$config_file" 2>/dev/null; then
+        write_xray_support_files false
+    fi
+    if grep -qi '"sing"' "$config_file" 2>/dev/null; then
+        write_sing_support_files false
+    fi
+
+    # Direct CLI mode: V2bX outbound list | set <NodeID> <URI> | del <NodeID>
+    if [[ "$sub_action" == "list" || "$sub_action" == "ls" ]]; then
+        echo -e "${yellow}当前节点及落地出站状态：${plain}"
+        _outbound_py_exec list
+        return $?
+    elif [[ "$sub_action" == "set" || "$sub_action" == "add" ]]; then
+        if [[ -z "$cli_node_id" || -z "$cli_uri" ]]; then
+            echo -e "${red}用法: V2bX outbound set <NodeID> <socks5://... 或 vless://...>${plain}"
+            return 1
+        fi
+        _outbound_backup
+        local res
+        if ! res=$(_outbound_py_exec set "$cli_node_id" "$cli_uri"); then
+            _outbound_rollback
+            return 1
+        fi
+        IFS='|' read -r _ r_core r_nid r_intag r_outtag r_desc <<< "$res"
+        echo -e "${green}已为 NodeID=${r_nid} (${r_core}) 绑定落地出站：${r_desc}${plain}"
+        echo -e "  入站标签 (inboundTag): ${yellow}${r_intag}${plain} -> 出站标签: ${green}${r_outtag}${plain}"
+        restart 0
+        check_status
+        if [[ $? != 0 ]]; then
+            echo -e "${red}检测到 V2bX 启动失败，正在自动回滚配置并重启...${plain}"
+            _outbound_rollback
+            restart 0
+            return 1
+        fi
+        echo -e "${green}V2bX 重启成功，落地出站已生效！${plain}"
+        return 0
+    elif [[ "$sub_action" == "del" || "$sub_action" == "rm" || "$sub_action" == "remove" ]]; then
+        if [[ -z "$cli_node_id" ]]; then
+            echo -e "${red}用法: V2bX outbound del <NodeID>${plain}"
+            return 1
+        fi
+        _outbound_backup
+        local res
+        if ! res=$(_outbound_py_exec del "$cli_node_id"); then
+            _outbound_rollback
+            return 1
+        fi
+        if [[ "$res" == DEL_NONE* ]]; then
+            echo -e "${yellow}NodeID=${cli_node_id} 当前未绑定落地出站，无需移除。${plain}"
+            return 0
+        fi
+        echo -e "${green}已移除 NodeID=${cli_node_id} 的落地出站配置，正在重启 V2bX...${plain}"
+        restart 0
+        echo -e "${green}已恢复直连出站！${plain}"
+        return 0
+    fi
+
+    # Interactive mode
+    echo -e "${yellow}========== 节点落地出站管理 (类似 3x-ui 出站分流) ==========${plain}"
+    if ! _outbound_py_exec list; then
+        [[ "$no_menu" == false ]] && before_show_menu
+        return 1
+    fi
+    echo -e "------------------------------------------------------------"
+    echo -e "  ${green}1.${plain} 绑定 / 修改节点落地出站 (粘贴 socks5:// 或 vless:// 链接)"
+    echo -e "  ${green}2.${plain} 移除节点落地出站 (恢复直连)"
+    echo -e "  ${green}0.${plain} 返回主菜单"
+    echo ""
+    local op=""
+    read -rp "请选择操作 [0-2]: " op
+    case "$op" in
+        1)
+            local def_nid="" target_nid="" uri_input=""
+            def_nid=$(_outbound_py_exec default_node 2>/dev/null || true)
+            if [[ -n "$def_nid" ]]; then
+                read -rp "请输入要绑定落地的 NodeID (默认 ${def_nid}): " target_nid
+                target_nid=${target_nid:-$def_nid}
+            else
+                read -rp "请输入要绑定落地的 NodeID: " target_nid
+            fi
+            target_nid=$(trim_whitespace "$target_nid")
+            if [[ -z "$target_nid" ]]; then
+                echo -e "${red}未输入 NodeID，已取消${plain}"
+                [[ "$no_menu" == false ]] && before_show_menu
+                return 1
+            fi
+            echo -e "${yellow}支持格式：${plain}"
+            echo -e "  - ${green}socks5://用户名:密码@IP:端口${plain} (也支持无密码 socks5://IP:端口)"
+            echo -e "  - ${green}vless://UUID@域名或IP:端口?security=reality|tls&type=tcp|ws|grpc...${plain}"
+            read -rp "请粘贴落地节点链接: " uri_input
+            uri_input=$(trim_whitespace "$uri_input")
+            if [[ -z "$uri_input" ]]; then
+                echo -e "${red}未输入落地链接，已取消${plain}"
+                [[ "$no_menu" == false ]] && before_show_menu
+                return 1
+            fi
+            _outbound_backup
+            local res=""
+            if ! res=$(_outbound_py_exec set "$target_nid" "$uri_input"); then
+                _outbound_rollback
+                [[ "$no_menu" == false ]] && before_show_menu
+                return 1
+            fi
+            IFS='|' read -r _ r_core r_nid r_intag r_outtag r_desc <<< "$res"
+            echo -e "${green}配置已写入！${plain}"
+            echo -e "  NodeID     : ${green}${r_nid}${plain} (核心: ${r_core})"
+            echo -e "  入站标签   : ${yellow}${r_intag}${plain}"
+            echo -e "  落地出站   : ${green}${r_desc}${plain} (tag: ${r_outtag})"
+            restart 0
+            check_status
+            if [[ $? != 0 ]]; then
+                echo -e "${red}检测到 V2bX 重启失败，已自动回滚到修改前配置并重启！请检查落地链接参数是否正确。${plain}"
+                _outbound_rollback
+                restart 0
+                [[ "$no_menu" == false ]] && before_show_menu
+                return 1
+            fi
+            echo -e "${green}V2bX 重启成功！NodeID=${r_nid} 现已通过落地节点出站（对所有客户端透明生效，落地密码不暴露）。${plain}"
+            ;;
+        2)
+            local def_nid="" target_nid=""
+            def_nid=$(_outbound_py_exec default_node 2>/dev/null || true)
+            if [[ -n "$def_nid" ]]; then
+                read -rp "请输入要移除落地的 NodeID (默认 ${def_nid}): " target_nid
+                target_nid=${target_nid:-$def_nid}
+            else
+                read -rp "请输入要移除落地的 NodeID: " target_nid
+            fi
+            target_nid=$(trim_whitespace "$target_nid")
+            if [[ -z "$target_nid" ]]; then
+                echo -e "${red}未输入 NodeID，已取消${plain}"
+                [[ "$no_menu" == false ]] && before_show_menu
+                return 1
+            fi
+            _outbound_backup
+            local res=""
+            if ! res=$(_outbound_py_exec del "$target_nid"); then
+                _outbound_rollback
+                [[ "$no_menu" == false ]] && before_show_menu
+                return 1
+            fi
+            if [[ "$res" == DEL_NONE* ]]; then
+                echo -e "${yellow}NodeID=${target_nid} 当前未绑定落地出站。${plain}"
+            else
+                echo -e "${green}已移除 NodeID=${target_nid} 的落地出站配置，正在重启 V2bX...${plain}"
+                restart 0
+                echo -e "${green}已恢复直连出站！${plain}"
+            fi
+            ;;
+        0|"")
+            ;;
+        *)
+            echo -e "${red}无效选择${plain}"
+            ;;
+    esac
+
+    [[ "$no_menu" == false ]] && before_show_menu
+}
+
 # 放开防火墙端口
 open_ports() {
     systemctl stop firewalld.service 2>/dev/null
@@ -2781,6 +3456,7 @@ show_usage() {
     echo "V2bX generate     - 生成 V2bX 配置文件"
     echo "V2bX add          - 新增节点 (保留已有节点，复用地址/密钥/证书)"
     echo "V2bX setapi [URL] - 一键修改面板API地址 (可选附带新Key，自动加固并重启)"
+    echo "V2bX outbound     - 配置节点落地出站 (支持 socks5:// 和 vless://，也可 V2bX outbound set <ID> <链接>)"
     echo "V2bX cert         - 申请/续签 HTTP 证书 (自动暂停并恢复80端口服务)"
     echo "V2bX update       - 更新 V2bX"
     echo "V2bX update x.x.x - 安装 V2bX 指定版本"
@@ -2818,11 +3494,12 @@ show_menu() {
   ${green}17.${plain} 申请/续签证书 (自动暂停并恢复80端口服务)
   ${green}18.${plain} 新增节点 (保留已有节点，复用地址/密钥/证书)
   ${green}19.${plain} 一键修改面板 API 地址 (保留所有节点/证书并重启)
-  ${green}20.${plain} 退出脚本
+  ${green}20.${plain} 配置节点落地出站 (绑定/移除 socks5:// 或 vless:// 落地)
+  ${green}21.${plain} 退出脚本
  "
  #后续更新可加入上方字符串中
     show_status
-    echo && read -rp "请输入选择 [0-20]: " num
+    echo && read -rp "请输入选择 [0-21]: " num
 
     case "${num}" in
         0) config ;;
@@ -2845,8 +3522,9 @@ show_menu() {
         17) check_install && apply_cert ;;
         18) add_node ;;
         19) change_api_host ;;
-        20) exit ;;
-        *) echo -e "${red}请输入正确的数字 [0-20]${plain}" ;;
+        20) manage_outbound ;;
+        21) exit ;;
+        *) echo -e "${red}请输入正确的数字 [0-21]${plain}" ;;
     esac
 }
 
@@ -2865,6 +3543,7 @@ if [[ $# > 0 ]]; then
         "generate") generate_config_file ;;
         "add"|"add_node"|"addnode") add_node 0 ;;
         "setapi"|"api"|"host") shift; change_api_host 0 "$@" ;;
+        "outbound"|"out"|"landing") shift; manage_outbound 0 "$@" ;;
         "cert") check_install 0 && apply_cert 0 ;;
         "install") check_uninstall 0 && install 0 ;;
         "uninstall") check_install 0 && uninstall 0 ;;
