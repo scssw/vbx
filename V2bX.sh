@@ -3161,17 +3161,23 @@ if action == "set":
         xray_obs.append(new_ob)
         save_json(outbound_file, xray_obs)
 
-        # Update route.json: remove old rule for this out_tag / in_tag and append after block rules
+        # Update route.json: remove old rule for this out_tag / in_tag and insert BEFORE any catch-all rule (e.g. IPv4_out network=udp,tcp)
         rules = []
         for r in xray_route.get("rules") or []:
             if isinstance(r, dict) and (r.get("outboundTag") == out_tag or (r.get("inboundTag") == [in_tag] and r.get("outboundTag", "").startswith("landing_node_"))):
                 continue
             rules.append(r)
-        rules.append({
+        new_rule = {
             "type": "field",
             "inboundTag": [in_tag],
             "outboundTag": out_tag,
-        })
+        }
+        insert_pos = len(rules)
+        for i, r in enumerate(rules):
+            if isinstance(r, dict) and r.get("outboundTag") != "block" and not r.get("inboundTag") and set(r.keys()) <= {"type", "outboundTag", "network"}:
+                insert_pos = i
+                break
+        rules.insert(insert_pos, new_rule)
         xray_route["rules"] = rules
         save_json(route_file, xray_route)
         print(f"OK|xray|{target_nid}|{in_tag}|{out_tag}|{describe_outbound(new_ob, 'xray')}")
